@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spectra-tool"
+version = "3.3.0"
+description = "吸收/发射光谱处理工具：多光谱叠加、归一化/基线/缩放/平移、FWHM 与积分、处理日志与复现、Word 报告"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "HB Zhang" }]
+keywords = ["spectroscopy", "absorption", "emission", "tkinter", "matplotlib"]
+classifiers = [
+    "Environment :: Win32 (MS Windows)",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+    "numpy>=1.23",
+    "matplotlib>=3.6",
+    "Pillow>=9.1",
+    "python-docx>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3", "ruff>=0.6.9", "black==25.1.0", "pyflakes>=3", "openpyxl>=3.1"]
+build = ["pyinstaller>=6.11"]
+
+[project.urls]
+Repository = "https://github.com/kongst147-netizen/spectra-tool"
+
+[project.scripts]
+spectra = "spectra.app:main"
+
+[tool.setuptools.packages.find]
+include = ["spectra*"]
+
+[tool.ruff]
+line-length = 100
+src = ["spectra", "tests"]
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+# E501：行宽交给 black（它不会拆长字符串/注释，强行要求会产生大量无意义换行）
+# UP031：本仓库沿用 v1 的 "%s" % x 风格（日志/数值格式化），f-string 并非总是更清晰
+ignore = ["E501", "UP031"]
+
+[tool.black]
+line-length = 100
+target-version = ["py39"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

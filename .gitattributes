@@ -1,0 +1,35 @@
+# 换行符策略：仓库内统一 LF，Windows 脚本例外。
+# 目的：避免 git 的 autocrlf 在不同机器上把整个仓库"全文件改动一次"。
+* text=auto eol=lf
+
+# Python / 文档 / 配置：一律 LF
+*.py     text eol=lf
+*.md     text eol=lf
+*.toml   text eol=lf
+*.yml    text eol=lf
+*.yaml   text eol=lf
+*.json   text eol=lf
+*.txt    text eol=lf
+*.spec   text eol=lf
+*.cfg    text eol=lf
+.gitignore       text eol=lf
+.gitattributes   text eol=lf
+
+# Windows 脚本：CRLF（Windows PowerShell 5.1 对 LF 支持不稳定）
+*.ps1    text eol=crlf
+*.bat    text eol=crlf
+*.cmd    text eol=crlf
+
+# 二进制：禁止换行转换，也避免 diff 误判
+*.png    binary
+*.jpg    binary
+*.jpeg   binary
+*.ico    binary
+*.gif    binary
+*.pdf    binary
+*.docx   binary
+*.xlsx   binary
+*.xlsm   binary
+*.zip    binary
+*.exe    binary
+*.dll    binary
