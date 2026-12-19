@@ -7,10 +7,11 @@
 SpectraTool 是用于叠加、处理和测量吸收及发射光谱的 Windows 桌面应用。界面支持中英文和明暗主题。
 
 - 读取 TXT、CSV、XLSX 和 XLSM，支持多工作表及不同波长网格的多条曲线。
-- 按波长或首峰归一化、扣基线、缩放、平移，支持移动平均、中值和 Savitzky–Golay 平滑，以及一阶和二阶微分。
+- 按波长或首峰（多尺度二阶导 / 红边高斯精修 / 经典）归一化、扣基线与参比背景、缩放、平移，支持移动平均、中值和 Savitzky–Golay 平滑，以及一阶和二阶微分。
 - 从图上选取区间测量积分面积和半高全宽，查看处理历史并撤销或重做。
 - 保存 Pipeline 和处理日志，导出可在独立 Python 环境运行的复现脚本。
 - 将曲线复制到 Excel 或 Origin，导出当前视图图片、数据、测量结果和 Word 报告。
+- 内置零依赖 MCP Server、CLI（`ctl` / `batch`）与工作流 Skill，支持 AI Agent 操控实时桌面界面、在关键节点停顿审阅并导出处理流程包。
 
 ## 安装和启动
 
@@ -42,6 +43,56 @@ $py = ".\.venv\Scripts\python.exe"
 3. 通过 **File → Save Pipeline…** 将处理步骤保存为 JSON。可在 **Log** 菜单重放并导出复现结果。
 
 `examples/make_demo.py` 从公式生成两条高斯光谱，供演示和测试使用。将实验输入和输出存到本机 `data/` 或 `local/`，日志、Pipeline 和数据目录标注会记录输入路径。
+
+## 接入 AI Agent 工作流（MCP / Skill / CLI）
+
+### 1. 配置 MCP（推荐）
+
+在支持 stdio MCP 的客户端（如 Antigravity、Claude Code、Cursor、Codex）中添加：
+
+```json
+{
+  "mcpServers": {
+    "spectra-tool": {
+      "command": "D:\\path\\to\\spectra-tool\\.venv\\Scripts\\python.exe",
+      "args": ["-m", "spectra.mcp_server"]
+    }
+  }
+}
+```
+
+若已执行 `pip install -e .`，也可以直接将 `"command"` 设为 `"spectra-mcp"`（省略 `"args"`）。
+
+### 2. 加载工作流 Skill（可选）
+
+将 [skills/spectra-workflow/SKILL.md](skills/spectra-workflow/SKILL.md) 放入 Agent 的技能目录，或在首次对话时让 Agent 先阅读该文件。默认遵循标准人机协同流程：打开并置顶 GUI → 扣长波背景 → 停顿审阅 → 同步界面手动修改 → 首峰归一化 → 在原目录导出 `*_pipeline.json`、`*_repro.py` 与 `*_processed.csv`（`*_plot.png` 与 `*_template.json` 按需开启）。
+
+### 3. 直接对 Agent 这样说
+
+- **刚下载、还没配置 MCP**：
+  > 请先阅读 `D:\path\to\spectra-tool\docs\工作流集成方案.md` 和 `skills/spectra-workflow/SKILL.md`，帮我接入 `spectra-tool`（MCP 或 `python -m spectra ctl`），然后打开 `D:\data\sample.xlsx`，先扣长波背景并停下来让我看软件界面，确认后再做首峰归一化并导出流程文件。
+- **已配置好 MCP 和 Skill**：
+  > 打开 `D:\data\sample.xlsx`，先检查长波平坦区和 800 nm 突跃，扣除背景后停下来给我看界面；同意后再按第一激子峰归一化并导出结果（如需同时出图可说明“顺便导出图片”）。
+- **在软件窗口手动微调后继续**：
+  > 我在软件里手动调整好了，同步一下当前界面状态，继续做首峰归一化并导出。
+- **复用旧流程处理新批次**：
+  > 用 `D:\data\sample_template.json` 处理 `D:\data\new1.txt`、`D:\data\new2.txt` 并导出结果。
+
+### 4. 免配 MCP 的 CLI 方式
+
+```powershell
+# 遥控活窗口（未启动会自动拉起并置顶）
+& $py -m spectra ctl open D:\data\sample.xlsx
+& $py -m spectra ctl inspect
+& $py -m spectra ctl baseline --wave 800
+& $py -m spectra ctl first-peak
+& $py -m spectra ctl export
+
+# 无头批量套用流程日志或模板
+& $py -m spectra batch --pipeline D:\data\sample_template.json D:\data\new1.txt D:\data\new2.txt --out D:\data\out
+```
+
+完整架构、14 个 MCP 工具清单与避坑说明见 [docs/工作流集成方案.md](docs/工作流集成方案.md) 与 [skills/spectra-workflow/SKILL.md](skills/spectra-workflow/SKILL.md)。
 
 ## 可选系统组件
 
