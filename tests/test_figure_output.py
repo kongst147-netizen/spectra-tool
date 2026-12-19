@@ -19,13 +19,10 @@ from spectra.ui.theme import LIGHT
 
 
 @pytest.fixture(scope="module")
-def app(tmp_path_factory):
-    try:
-        root = tk.Tk()
-    except tk.TclError as exc:
-        pytest.skip(f"没有可用的图形环境：{exc}")
-    root.withdraw()
-    app = MainWindow(root, AppConfig(language="zh", show_data_dir=True), LIGHT)
+def app(tk_root, tmp_path_factory):
+    win = tk.Toplevel(tk_root)
+    win.withdraw()
+    app = MainWindow(win, AppConfig(language="zh", show_data_dir=True), LIGHT)
     app._toast.show = Mock()
     app._show_error = Mock()
     wl = np.linspace(400, 800, 401)
@@ -40,7 +37,10 @@ def app(tmp_path_factory):
     _, derivative = app._visible_plots()
     derivative.set_ylim(-0.001, 0.001)
     yield app
-    root.destroy()
+    try:
+        win.destroy()
+    except tk.TclError:
+        pass
 
 
 @pytest.mark.parametrize("index", [0, 1], ids=["original", "derivative"])

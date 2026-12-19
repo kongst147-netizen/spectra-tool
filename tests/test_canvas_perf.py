@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import tkinter as tk
 from types import SimpleNamespace
 
 import numpy as np
@@ -16,19 +15,10 @@ from spectra.ui.theme import apply_theme, get_palette
 
 
 @pytest.fixture(scope="module")
-def tk_env():
-    """模块级共享 Tk 根窗口（避免 Windows Anaconda 反复创建/销毁 Tcl 解释器报 init.tcl）。"""
-    try:
-        root = tk.Tk()
-    except tk.TclError:
-        pytest.skip("没有可用的图形环境")
-    root.withdraw()
-    theme = apply_theme(root, get_palette("light"))
-    yield root, theme
-    try:
-        root.destroy()
-    except tk.TclError:
-        pass
+def tk_env(tk_root):
+    """复用 session 级共享隐藏 Tk 根窗口并应用浅色主题。"""
+    theme = apply_theme(tk_root, get_palette("light"))
+    return tk_root, theme
 
 
 def _make_canvas(tk_env):

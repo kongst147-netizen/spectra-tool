@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import tkinter as tk
-
 import numpy as np
 from spectra.config import AppConfig
 from spectra.core.analysis import (
@@ -155,28 +153,23 @@ def test_controller_persists_and_replays_first_peak_method(tmp_path):
     assert "1 / 1 步通过校验" in report or "1 / 1 steps passed validation" in report
 
 
-def test_processing_panel_split_dropdown_light_and_dark():
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        for pal_name in ("light", "dark"):
-            theme = apply_theme(root, get_palette(pal_name))
-            state = {"method": FIRST_PEAK_METHOD_D2_MULTISCALE}
-            panel = ProcessingPanel(
-                root,
-                theme,
-                callbacks={
-                    "first_peak": lambda: None,
-                    "get_first_peak_method": lambda st=state: st["method"],
-                    "set_first_peak_method": lambda m, st=state: st.__setitem__("method", m),
-                },
-            )
-            try:
-                panel.pack(fill="both", expand=True)
-                assert panel._first_peak_drop is not None
-                panel._select_first_peak_method(FIRST_PEAK_METHOD_D2_RED_EDGE_FIT)
-                assert state["method"] == FIRST_PEAK_METHOD_D2_RED_EDGE_FIT
-            finally:
-                panel.destroy()
-    finally:
-        root.destroy()
+def test_processing_panel_split_dropdown_light_and_dark(tk_root):
+    for pal_name in ("light", "dark"):
+        theme = apply_theme(tk_root, get_palette(pal_name))
+        state = {"method": FIRST_PEAK_METHOD_D2_MULTISCALE}
+        panel = ProcessingPanel(
+            tk_root,
+            theme,
+            callbacks={
+                "first_peak": lambda: None,
+                "get_first_peak_method": lambda st=state: st["method"],
+                "set_first_peak_method": lambda m, st=state: st.__setitem__("method", m),
+            },
+        )
+        try:
+            panel.pack(fill="both", expand=True)
+            assert panel._first_peak_drop is not None
+            panel._select_first_peak_method(FIRST_PEAK_METHOD_D2_RED_EDGE_FIT)
+            assert state["method"] == FIRST_PEAK_METHOD_D2_RED_EDGE_FIT
+        finally:
+            panel.destroy()

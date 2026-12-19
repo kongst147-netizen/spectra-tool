@@ -105,21 +105,6 @@ def test_series_colors_visible_on_canvas(palette):
 
 
 @pytest.fixture(scope="module")
-def tk_root():
-    tk = pytest.importorskip("tkinter")
-    try:
-        root = tk.Tk()
-    except tk.TclError:
-        pytest.skip("没有可用的图形环境")
-    root.withdraw()
-    yield root
-    try:
-        root.destroy()
-    except tk.TclError:
-        pass
-
-
-@pytest.fixture(scope="module")
 def theme(tk_root):
     from spectra.ui.theme import apply_theme
 

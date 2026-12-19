@@ -31,3 +31,23 @@ def samples_dir(tmp_path_factory):
     directory = tmp_path_factory.mktemp("spectra-samples")
     write_demo(directory)
     return directory
+
+
+@pytest.fixture(scope="session")
+def tk_root():
+    """整个 pytest 会话共享一个隐藏 Tk 根窗口。
+
+    Windows Tcl/Tk 在同一进程内反复创建并销毁多个 tk.Tk() 会偶发报
+    ttk/treeview.tcl 读取失败；统一复用单个隐藏 root 可彻底消除抖动。
+    """
+    tk = pytest.importorskip("tkinter")
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"没有可用的图形环境：{exc}")
+    root.withdraw()
+    yield root
+    try:
+        root.destroy()
+    except tk.TclError:
+        pass
