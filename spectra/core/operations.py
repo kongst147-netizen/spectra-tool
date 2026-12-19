@@ -46,6 +46,25 @@ def apply_baseline(x: np.ndarray, y: np.ndarray, wave_nm: float) -> np.ndarray:
     return np.array(y, dtype=float, copy=True) - base
 
 
+def apply_reference_subtract(
+    x: np.ndarray,
+    y: np.ndarray,
+    ref_x: np.ndarray,
+    ref_y: np.ndarray,
+    scale: float = 1.0,
+) -> np.ndarray:
+    """扣参比背景：按当前光谱波长网格插值参比光谱并减去 scale × ref。"""
+    wl = np.asarray(x, dtype=float)
+    val = np.array(y, dtype=float, copy=True)
+    rx = np.asarray(ref_x, dtype=float)
+    ry = np.asarray(ref_y, dtype=float)
+    if rx.size == 0 or ry.size == 0 or wl.size == 0:
+        return val
+    order = np.argsort(rx)
+    interp_ref = np.interp(wl, rx[order], ry[order])
+    return val - float(scale) * interp_ref
+
+
 def apply_offset(x: np.ndarray, y: np.ndarray, delta: float) -> np.ndarray:
     """上下平移：整体加上 delta（正数上移）。"""
     return np.array(y, dtype=float, copy=True) + float(delta)

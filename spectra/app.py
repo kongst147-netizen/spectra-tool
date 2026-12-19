@@ -208,6 +208,25 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="store_true",
         help=i18n.tr("显示版本号后退出", "Print the version and exit"),
     )
+    parser.add_argument(
+        "--bridge",
+        action="store_true",
+        help=i18n.tr(
+            "启用本地 HTTP 控制桥（供 MCP / CLI 协同控制）",
+            "Enable the local HTTP control bridge (for MCP / CLI integration)",
+        ),
+    )
+    parser.add_argument(
+        "--bridge-port",
+        type=int,
+        default=0,
+        help=i18n.tr("控制桥端口（默认 0 自动分配）", "Control bridge port (0 = auto)"),
+    )
+    parser.add_argument(
+        "--bridge-file",
+        default=None,
+        help=i18n.tr("控制桥会话文件路径（覆盖默认 bridge.json）", "Path to bridge session file"),
+    )
     return parser.parse_args(argv)
 
 
@@ -217,7 +236,18 @@ def main(argv: list[str] | None = None) -> int:
         multiprocessing.freeze_support()  # PyInstaller onefile 必须，源码运行无副作用
     except Exception:
         pass
-    args = _parse_args(argv)
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if raw_args:
+        head = raw_args[0]
+        if head == "mcp":
+            from .mcp_server import main as mcp_main
+
+            return int(mcp_main(raw_args[1:]))
+        if head in ("ctl", "batch"):
+            from .cli import main as cli_main
+
+            return int(cli_main(raw_args))
+    args = _parse_args(raw_args)
     if args.version:
         # windowed exe 里 sys.stdout 是 None，直接 print 会抛 AttributeError；
         # 静默处理，保证 --version 在打包后仍返回 0（可用于安装/冒烟检查）。
@@ -281,10 +311,32 @@ def main(argv: list[str] | None = None) -> int:
     files = [path for path in args.files if os.path.isfile(path)]
     if files:
         root.after(120, lambda: window.controller.open_paths(files))
+    bridge_server = None
+    if args.bridge or os.environ.get("SPECTRA_ENABLE_BRIDGE") == "1":
+        try:
+            from .bridge import BridgeDispatcher, BridgeServer
+
+            dispatcher = BridgeDispatcher(window.controller, window=window)
+            bridge_server = BridgeServer(
+                dispatcher,
+                port=args.bridge_port,
+                session_path=args.bridge_file,
+                invoke_on_main=window.invoke_on_main,
+            )
+            window.attach_bridge(bridge_server)
+            bridge_server.start()
+        except Exception as exc:
+            _write_crash_log(f"Bridge startup failed: {exc}")
     try:
         root.mainloop()
     except KeyboardInterrupt:
         pass
+    finally:
+        if bridge_server is not None:
+            try:
+                bridge_server.stop()
+            except Exception:
+                pass
     return 0
 
 

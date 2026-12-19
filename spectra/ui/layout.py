@@ -370,6 +370,8 @@ class LayoutMixin:
                 "baseline": self._baseline,
                 "jump": self._jump_fix,
                 "first_peak": self._first_peak,
+                "get_first_peak_method": lambda: self.controller.first_peak_method(),
+                "set_first_peak_method": self._set_first_peak_method,
                 "smooth": self._smooth,
                 "differentiate": self._differentiate,
                 "drag_shift": lambda: self._toggle_drag_tool("shift"),
@@ -763,6 +765,7 @@ class LayoutMixin:
         self._status_dot.pack(side="left", padx=(S(12), S(7)))
         self._theme.add(self._status_dot, bg="surface")
         self._status_dot_color = p.success
+        self._last_painted_dot_color = None
         self._paint_status_dot()
 
         self._status_var = tk.StringVar(value=i18n.t("就绪"))
@@ -835,7 +838,14 @@ class LayoutMixin:
             or bool(getattr(self, "_measure_mode", None))
             or bool(getattr(self, "_pick_mode", None))
         )
-        self._status_dot_color = self.palette.accent if active else self.palette.success
+        new_color = self.palette.accent if active else self.palette.success
+        if (
+            new_color == getattr(self, "_status_dot_color", None)
+            and getattr(self, "_last_painted_dot_color", None) == new_color
+        ):
+            return
+        self._status_dot_color = new_color
+        self._last_painted_dot_color = new_color
         self._paint_status_dot()
 
     # ================================================================ 画布头：路径 / 模式条
@@ -852,6 +862,10 @@ class LayoutMixin:
             return
         if width <= 1:
             width = self.theme.S(260)  # 首帧还没拿到真实宽度
+        key = (text, width)
+        if key == getattr(self, "_last_path_render", None):
+            return
+        self._last_path_render = key
         try:
             label.configure(text=ellipsize(self.theme.font_obj(FONT_MICRO), text, width))
         except tk.TclError:

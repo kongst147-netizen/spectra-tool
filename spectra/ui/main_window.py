@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+import queue
+import threading
 import tkinter as tk
 
 from ..config import AppConfig
@@ -68,6 +70,10 @@ class MainWindow(MenuMixin, LayoutMixin, ShortcutMixin, ActionsMixin, tk.Frame):
         self._destroyed = False
         # 分栏位置恢复是"一次性"的：布局还没拿到真实宽度时会保持 pending，等 Configure
         self._sash_pending = True
+        # 可选本地控制桥（--bridge 启动时启用）：后台 HTTP 线程通过队列派发到 Tk 主线程
+        self._bridge_server = None
+        self._bridge_queue: queue.Queue | None = None
+        self._bridge_poll_job: str | None = None
 
         self._wire_controller()
         # 先搭外壳（应用栏里含菜单条宿主），再往里填菜单条目
@@ -390,6 +396,10 @@ class MainWindow(MenuMixin, LayoutMixin, ShortcutMixin, ActionsMixin, tk.Frame):
             locked = bool(self.controller.state.spectra) and self.canvas.is_view_locked()
         except (tk.TclError, AttributeError):
             return
+        state_key = (locked, self.palette.name, i18n.get_language())
+        if state_key == getattr(self, "_last_view_lock_key", None):
+            return
+        self._last_view_lock_key = state_key
         text = (
             i18n.tr("视图：已锁定", "View: Locked")
             if locked
@@ -411,6 +421,9 @@ class MainWindow(MenuMixin, LayoutMixin, ShortcutMixin, ActionsMixin, tk.Frame):
             pass
 
     def _set_status(self, text: str) -> None:
+        if text == getattr(self, "_last_status_text", None):
+            return
+        self._last_status_text = text
         try:
             self._status_var.set(text)
         except (tk.TclError, AttributeError):
@@ -448,6 +461,9 @@ class MainWindow(MenuMixin, LayoutMixin, ShortcutMixin, ActionsMixin, tk.Frame):
         except tk.TclError:
             pass
         self._restyle_menu()
+        self._last_view_lock_key = None
+        self._last_path_render = None
+        self._last_painted_dot_color = None
         self._apply_theme_to_layout()
         # 只刷新"显示什么"，不调用 _refresh_all：那会触发 autoscale 把用户缩放位置重置
         self._refresh_view()
@@ -462,8 +478,80 @@ class MainWindow(MenuMixin, LayoutMixin, ShortcutMixin, ActionsMixin, tk.Frame):
         theme_name = i18n.tr("暗色", "dark") if palette.name == "dark" else i18n.tr("浅色", "light")
         self._set_status(i18n.tr("已切换到%s主题。", "Switched to the %s theme.") % theme_name)
 
+    # ================================================================ Bridge 桥接
+    def attach_bridge(self, server) -> None:
+        """绑定 BridgeServer 并在 Tk 主线程启动队列轮询。"""
+        self._bridge_server = server
+        self._bridge_queue = queue.Queue()
+        if self._bridge_poll_job is None:
+            self._bridge_poll_job = self.root.after(20, self._poll_bridge)
+
+    def invoke_on_main(self, fn, timeout: float = 55.0):
+        """从后台线程同步投递一个回调到 Tk 主线程执行并返回结果。"""
+        q = self._bridge_queue
+        if q is None or self._destroyed:
+            raise RuntimeError("Bridge main-thread queue is not active.")
+        done = threading.Event()
+        box: dict = {}
+        q.put((fn, box, done))
+        if not done.wait(timeout=timeout):
+            raise TimeoutError("Timed out waiting for Tk main thread.")
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
+    def _poll_bridge(self) -> None:
+        self._bridge_poll_job = None
+        if self._destroyed or self._bridge_queue is None:
+            return
+        while True:
+            try:
+                fn, box, done = self._bridge_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                box["result"] = fn()
+            except Exception as exc:
+                box["error"] = exc
+            finally:
+                done.set()
+        if not self._destroyed:
+            try:
+                self._bridge_poll_job = self.root.after(20, self._poll_bridge)
+            except tk.TclError:
+                self._bridge_poll_job = None
+
+    def focus_window(self) -> None:
+        """唤醒并尽量置顶当前窗口（Windows 下用瞬时 topmost 突破焦点限制）。"""
+        if self._destroyed:
+            return
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.attributes("-topmost", True)
+            self.root.after(
+                150,
+                lambda: None if self._destroyed else self.root.attributes("-topmost", False),
+            )
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
     # ================================================================ 关闭
     def on_close(self) -> None:
+        if self._bridge_poll_job is not None:
+            try:
+                self.root.after_cancel(self._bridge_poll_job)
+            except tk.TclError:
+                pass
+            self._bridge_poll_job = None
+        if self._bridge_server is not None:
+            server = self._bridge_server
+            self._bridge_server = None
+            try:
+                server.stop()
+            except Exception:
+                pass
         try:
             self.config.window_geometry = self.root.geometry()
         except tk.TclError:

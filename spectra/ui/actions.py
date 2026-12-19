@@ -556,6 +556,20 @@ class ActionsMixin:
     def _first_peak(self) -> None:
         self.controller.apply_first_peak()
 
+    def _set_first_peak_method(self, method: str) -> None:
+        from .sidebar import ProcessingPanel
+
+        chosen = self.controller.set_first_peak_method(method)
+        panel = getattr(self, "_processing", None)
+        if panel is not None and hasattr(panel, "set_first_peak_method_label"):
+            panel.set_first_peak_method_label(chosen)
+        label = ProcessingPanel.first_peak_method_label(chosen)
+        self._toast.show(
+            i18n.tr("寻峰方式已切换并记住：%s", "Peak detection method saved: %s") % label,
+            "info",
+        )
+        self._set_status(i18n.tr("第一激子峰寻峰方式：%s", "First-peak method: %s") % label)
+
     def _jump_fix(self) -> None:
         self.controller.apply_jump_fix()
 

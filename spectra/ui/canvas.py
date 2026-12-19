@@ -107,11 +107,20 @@ class PlotCanvas(RenderMixin, InteractionMixin, tk.Frame):
 
         # ---- 动态图元（blit） ----
         self._bg = None
+        self._stable_bg = None  # _bg + 静态叠加层（选中高亮线 + FWHM 标注）
         self._dynamic_drawn = False
         self._draw_job = None
+        self._blit_job = None
+        self._last_blit_t = 0.0
         self._in_draw_loop = False
         self._draw_again = False
         self._exporting = False
+        self._pending_resize: tuple[int, int] | None = None
+        self._last_canvas_px: tuple[int, int] | None = None
+        self._resize_apply_job = None
+        self._scroll_preview_job = None
+        self._scroll_settle_job = None
+        self._scrolling = False
         self._vline = None
         self._vline_text = None
         self._xhair_v = None
@@ -164,5 +173,8 @@ class PlotCanvas(RenderMixin, InteractionMixin, tk.Frame):
         self.canvas.mpl_connect("motion_notify_event", self._on_motion)
         self.canvas.mpl_connect("button_release_event", self._on_release)
         self.canvas.mpl_connect("scroll_event", self._on_scroll)
-        self.canvas_widget.bind("<Configure>", self._on_resize, add="+")
+        # 替换 FigureCanvasTkAgg.__init__ 里直接绑定的 <Configure> -> self.resize：
+        # 拖动窗口边框/分栏时不再每像素执行一次全量 draw()，改为 60ms 防抖一次落位。
+        self._orig_canvas_resize = self.canvas.resize
+        self.canvas_widget.bind("<Configure>", self._on_canvas_tk_resize)
         self.canvas.draw()

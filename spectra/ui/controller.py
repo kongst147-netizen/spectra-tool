@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import os
 import re
@@ -20,10 +21,19 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 
 import numpy as np
 
-from ..core.analysis import FwhmResult, detect_first_exciton_peak, fwhm_in_range, integrate_range
+from ..core.analysis import (
+    FIRST_PEAK_METHOD_D2_MULTISCALE,
+    FIRST_PEAK_METHOD_LEGACY,
+    FIRST_PEAK_METHODS,
+    FwhmResult,
+    detect_first_exciton_peak,
+    fwhm_in_range,
+    integrate_range,
+)
 from ..core.commands import (
     Command,
     CommandResult,
@@ -35,6 +45,7 @@ from ..core.commands import (
     ScaleByFactor,
     SmoothSpectrum,
     SubtractBaseline,
+    SubtractReference,
     TransformDerivative,
 )
 from ..core.io import LoadError, load_paths, load_spectra
@@ -69,6 +80,7 @@ TARGET_ACTIONS = (
     "按第一激子峰归一化",
     "按波长缩放",
     "扣基线",
+    SubtractReference.action,
     "上下平移",
     "800nm 突跃矫正",
     SmoothSpectrum.action,
@@ -712,6 +724,88 @@ class AppController:
             % (nm, len(selected)),
         )
 
+    def apply_reference_subtract(
+        self, reference: str, scale: float = 1.0, *, exclude_reference: bool = True
+    ) -> bool:
+        """扣参比背景：减去已加载光谱（按 id/名称）或外部参比文件。"""
+        selected = self._require_selection()
+        if selected is None:
+            return False
+        ref_key = str(reference or "").strip()
+        if not ref_key:
+            self._error(
+                i18n.tr("参比背景失败", "Reference subtraction failed"),
+                i18n.tr("未指定参比光谱或文件路径。", "No reference spectrum or file path given."),
+            )
+            return False
+        ref_sp = self.state.by_id(ref_key)
+        if ref_sp is None:
+            for sp in self.state.spectra:
+                if sp.name == ref_key:
+                    ref_sp = sp
+                    break
+        if ref_sp is not None:
+            ref_name = ref_sp.name
+            ref_path = ref_sp.path or ""
+            ref_wl = ref_sp.wl
+            ref_vals = ref_sp.values
+            if exclude_reference:
+                selected = [sp for sp in selected if sp.id != ref_sp.id]
+        elif os.path.isfile(ref_key):
+            try:
+                series = load_spectra(ref_key)
+            except Exception as exc:
+                self._error(
+                    i18n.tr("读取参比失败", "Failed to read reference"),
+                    i18n.tr("无法读取参比文件：%s", "Cannot read reference file: %s") % ref_key,
+                    str(exc),
+                )
+                return False
+            if not series:
+                self._error(
+                    i18n.tr("读取参比失败", "Failed to read reference"),
+                    i18n.tr(
+                        "参比文件中没有可用数据列。", "Reference file contains no usable columns."
+                    ),
+                )
+                return False
+            item = series[0]
+            ref_name = item.name
+            ref_path = os.path.abspath(ref_key)
+            ref_wl = np.asarray(item.wl, dtype=float)
+            ref_vals = np.asarray(item.values, dtype=float)
+        else:
+            self._error(
+                i18n.tr("找不到参比光谱", "Reference spectrum not found"),
+                i18n.tr("未找到参比光谱或文件：%s", "Could not find reference spectrum or file: %s")
+                % ref_key,
+            )
+            return False
+        if not selected:
+            self._toast(
+                i18n.tr(
+                    "排除参比自身后没有待处理的曲线。",
+                    "No target spectra left after excluding reference.",
+                ),
+                "warning",
+            )
+            return False
+        return self._run_command(
+            SubtractReference(
+                reference_name=ref_name,
+                reference_path=ref_path,
+                scale=float(scale),
+                ref_wl=tuple(float(v) for v in ref_wl),
+                ref_values=tuple(float(v) for v in ref_vals),
+            ),
+            selected,
+            i18n.tr(
+                "已减去参比背景 %s（%d 条）。",
+                "Subtracted reference %s (%d spectra).",
+            )
+            % (ref_name, len(selected)),
+        )
+
     def apply_scale(self, factor: float) -> bool:
         selected = self._require_selection()
         if selected is None:
@@ -740,12 +834,28 @@ class AppController:
             % (len(selected), delta),
         )
 
-    def apply_first_peak(self) -> bool:
+    def first_peak_method(self) -> str:
+        method = str(getattr(self.config, "first_peak_method", FIRST_PEAK_METHOD_D2_MULTISCALE))
+        return method if method in FIRST_PEAK_METHODS else FIRST_PEAK_METHOD_D2_MULTISCALE
+
+    def set_first_peak_method(self, method: str) -> str:
+        chosen = str(method or "").strip()
+        if chosen not in FIRST_PEAK_METHODS:
+            raise ValueError(f"Unknown first peak method: {chosen}")
+        self.config.first_peak_method = chosen
+        if hasattr(self.config, "save_config"):
+            self.config.save_config()
+        return chosen
+
+    def apply_first_peak(self, method: str | None = None) -> bool:
         selected = self._require_selection()
         if selected is None:
             return False
+        chosen = method or self.first_peak_method()
+        if chosen not in FIRST_PEAK_METHODS:
+            raise ValueError(f"Unknown first peak method: {chosen}")
         ok = self._run_command(
-            FirstPeakNormalize(),
+            FirstPeakNormalize(method=chosen),
             selected,
             i18n.tr(
                 "已按第一激子峰归一化（%d 条）。",
@@ -1351,7 +1461,224 @@ class AppController:
             )
         return result
 
+    def inspect_spectra(
+        self,
+        wave_nm: float | None = None,
+        tail_range_nm: tuple[float, float] | None = None,
+        detect_peaks: bool = True,
+        peak_method: str | None = None,
+    ) -> list[dict]:
+        """只读诊断已加载光谱：波长范围、长波平坦区建议、800nm 突跃与候选首峰。"""
+        chosen_method = peak_method or self.first_peak_method()
+        out: list[dict] = []
+        for sp in self.state.spectra:
+            wl = np.asarray(sp.wl, dtype=float)
+            val = np.asarray(sp.values, dtype=float)
+            finite_mask = np.isfinite(wl) & np.isfinite(val)
+            wl_f = wl[finite_mask]
+            val_f = val[finite_mask]
+            item: dict = {
+                "id": sp.id,
+                "name": sp.name,
+                "path": sp.path or "",
+                "visible": bool(sp.visible),
+                "selected": sp.id in self.state.selected_ids,
+                "n_points": int(wl.size),
+                "wl_min": float(wl_f.min()) if wl_f.size else None,
+                "wl_max": float(wl_f.max()) if wl_f.size else None,
+                "y_min": float(val_f.min()) if val_f.size else None,
+                "y_max": float(val_f.max()) if val_f.size else None,
+                "value_at_wave": float(sp.value_at(wave_nm)) if wave_nm is not None else None,
+                "suggested_baseline_nm": None,
+                "tail_stats": None,
+                "jump_800_delta": None,
+                "first_peak": None,
+            }
+            if wl_f.size >= 2:
+                wl_min = float(wl_f.min())
+                wl_max = float(wl_f.max())
+                span = wl_max - wl_min
+                if tail_range_nm is not None:
+                    lo, hi = (
+                        (float(tail_range_nm[0]), float(tail_range_nm[1]))
+                        if tail_range_nm[0] <= tail_range_nm[1]
+                        else (float(tail_range_nm[1]), float(tail_range_nm[0]))
+                    )
+                else:
+                    hi = wl_max
+                    lo = max(wl_min, wl_max - min(100.0, 0.2 * span))
+                mask = (wl_f >= lo) & (wl_f <= hi)
+                if np.count_nonzero(mask) < 3:
+                    # 区间内点数不足时回退到最末尾 10%
+                    k = max(2, int(round(wl_f.size * 0.1)))
+                    tw = wl_f[-k:]
+                    tv = val_f[-k:]
+                else:
+                    tw = wl_f[mask]
+                    tv = val_f[mask]
+                if tw.size:
+                    lo_eff, hi_eff = float(tw.min()), float(tw.max())
+                    mean_v = float(np.mean(tv))
+                    std_v = float(np.std(tv))
+                    suggested_nm = 0.5 * (lo_eff + hi_eff)
+                    win = min(max(5, tw.size // 5), tw.size)
+                    if win >= 3 and tw.size >= win:
+                        best_std = float("inf")
+                        best_idx = tw.size // 2
+                        for start in range(0, tw.size - win + 1):
+                            seg_std = float(np.std(tv[start : start + win]))
+                            if seg_std < best_std:
+                                best_std = seg_std
+                                best_idx = start + win // 2
+                        suggested_nm = float(tw[best_idx])
+                    item["suggested_baseline_nm"] = suggested_nm
+                    item["tail_stats"] = {
+                        "lo_nm": lo_eff,
+                        "hi_nm": hi_eff,
+                        "mean": mean_v,
+                        "std": std_v,
+                        "n_points": int(tw.size),
+                    }
+                if wl_min <= 799.0 and wl_max >= 800.0:
+                    item["jump_800_delta"] = float(sp.value_at(799.0) - sp.value_at(800.0))
+            if detect_peaks and wl.size >= 12:
+                det = detect_first_exciton_peak(wl, val, method=chosen_method)
+                if det is not None:
+                    snr_val = float(det.snr) if np.isfinite(det.snr) else None
+                    item["first_peak"] = {
+                        "peak_nm": float(det.peak_nm),
+                        "ref_value": float(det.ref_value),
+                        "snr": snr_val,
+                    }
+            out.append(item)
+        return out
+
     # ================================================================ 日志/复现
+    def build_pipeline_template(self) -> dict:
+        """构建去除源路径与逐曲线中间值的可复用流程模板。"""
+        strip_keys = {"refs", "bases", "offsets", "peaks", "fixed", "skipped"}
+        plan = self.build_repro_plan()
+        steps = []
+        for step in plan.steps:
+            params = {
+                k: copy.deepcopy(v)
+                for k, v in (step.get("params") or {}).items()
+                if k not in strip_keys
+            }
+            steps.append({"action": step["action"], "params": params})
+        return {
+            "format": "spectra-pipeline-template",
+            "version": 1,
+            "steps": steps,
+        }
+
+    def export_workflow_bundle(
+        self,
+        output_dir: str | None = None,
+        stem: str | None = None,
+        *,
+        include_pipeline: bool = True,
+        include_repro_script: bool = True,
+        include_processed_data: bool = True,
+        include_figure: bool = False,
+        save_template: bool = False,
+        render=None,
+        dpi: int = 300,
+    ) -> dict:
+        """在原数据目录（或指定目录）导出工作流产物包。
+
+        默认导出 _pipeline.json + _repro.py + _processed.csv；
+        图片（_plot.png）与可复用模板（_template.json）按需开启。
+        """
+        if not self.state.spectra:
+            raise ValueError("当前没有已打开的光谱。")
+        unique_sources: list[str] = []
+        seen_sources: set[str] = set()
+        for sp in self.state.spectra:
+            if sp.path:
+                abs_src = os.path.abspath(sp.path)
+                key = os.path.normcase(abs_src)
+                if key not in seen_sources:
+                    seen_sources.add(key)
+                    unique_sources.append(abs_src)
+        if output_dir:
+            out_dir = os.path.abspath(str(output_dir))
+        elif unique_sources:
+            out_dir = os.path.dirname(unique_sources[0])
+        else:
+            raise ValueError("Cannot infer output_dir: no source file path")
+        if stem:
+            base_stem = str(stem).strip()
+        elif len(unique_sources) == 1:
+            base_stem = Path(unique_sources[0]).stem
+        elif unique_sources:
+            first_stem = Path(unique_sources[0]).stem
+            base_stem = f"{first_stem}_and_{len(unique_sources) - 1}_more"
+        else:
+            base_stem = "spectra_session"
+        # 清理 Windows 文件名非法字符
+        base_stem = re.sub(r'[<>:"/\\|?*]+', "_", base_stem).strip(" ._") or "spectra_session"
+        os.makedirs(out_dir, exist_ok=True)
+
+        planned: list[str] = []
+        pipeline_path = os.path.join(out_dir, f"{base_stem}_pipeline.json")
+        repro_path = os.path.join(out_dir, f"{base_stem}_repro.py")
+        data_path = os.path.join(out_dir, f"{base_stem}_processed.csv")
+        figure_path = os.path.join(out_dir, f"{base_stem}_plot.png")
+        template_path = os.path.join(out_dir, f"{base_stem}_template.json")
+        if include_pipeline:
+            planned.append(pipeline_path)
+        if include_repro_script:
+            planned.append(repro_path)
+        if include_processed_data:
+            planned.append(data_path)
+        if include_figure:
+            planned.append(figure_path)
+        if save_template:
+            planned.append(template_path)
+        exporters.check_export_paths(planned, self.state.spectra)
+
+        written: dict[str, str] = {}
+        warnings: list[str] = []
+        if include_pipeline:
+            if self.export_pipeline(pipeline_path):
+                written["pipeline"] = pipeline_path
+            else:
+                warnings.append(
+                    "pipeline skipped (no reproducible steps or missing source imports)"
+                )
+        if include_repro_script:
+            if self.export_repro_script(repro_path):
+                written["repro_script"] = repro_path
+            else:
+                warnings.append("repro_script skipped (no processing record)")
+        if include_processed_data:
+            export_targets = [sp for sp in self.state.spectra if sp.visible] or list(
+                self.state.spectra
+            )
+            exporters.write_pairwise(data_path, export_targets, self.state.x_mode)
+            self._log_add("导出处理后数据", detail=data_path, spectra=export_targets)
+            written["processed_data"] = data_path
+        if save_template:
+            tmpl = self.build_pipeline_template()
+            exporters.write_text(template_path, json.dumps(tmpl, ensure_ascii=False, indent=2))
+            self._log_add("导出流程模板", detail=template_path)
+            written["template"] = template_path
+        if include_figure:
+            if render is None:
+                warnings.append("figure skipped (no renderer provided)")
+            else:
+                render(figure_path, dpi)
+                self._log_add("保存光谱图片", detail=figure_path, spectra=self.state.spectra)
+                written["figure"] = figure_path
+        return {
+            "ok": True,
+            "output_dir": out_dir,
+            "stem": base_stem,
+            "files": written,
+            "warnings": warnings,
+        }
+
     def export_pipeline(self, path: str) -> bool:
         """以现有重放可读的 JSON 日志格式保存处理流程。"""
         plan = self.build_repro_plan()
@@ -1549,6 +1876,29 @@ class AppController:
                 return NormalizeByWavelength(wave_nm=float(params["wave_nm"]))
             if action == "扣基线":
                 return SubtractBaseline(wave_nm=float(params["wave_nm"]))
+            if action == SubtractReference.action:
+                ref_path = params.get("reference_path") or ""
+                ref_name = params.get("reference_name") or ""
+                scale = float(params.get("scale", 1.0))
+                if not ref_path or not os.path.isfile(ref_path):
+                    return None
+                series = load_spectra(ref_path)
+                picked = None
+                for item in series:
+                    if item.name == ref_name:
+                        picked = item
+                        break
+                if picked is None and series:
+                    picked = series[0]
+                if picked is None:
+                    return None
+                return SubtractReference(
+                    reference_name=ref_name or picked.name,
+                    reference_path=os.path.abspath(ref_path),
+                    scale=scale,
+                    ref_wl=tuple(float(v) for v in picked.wl),
+                    ref_values=tuple(float(v) for v in picked.values),
+                )
             if action == "按波长缩放":
                 return ScaleByFactor(
                     float(params["factor"]), keep_derivatives=params.get("keep_derivatives") is True
@@ -1561,7 +1911,10 @@ class AppController:
                 return FixJump800()
             if action == "按第一激子峰归一化":
                 # 有记录值就按记录值复现（严格还原"当时"的处理）
-                return FirstPeakNormalize(refs=params.get("refs") or None)
+                return FirstPeakNormalize(
+                    refs=params.get("refs") or None,
+                    method=str(params.get("method") or FIRST_PEAK_METHOD_LEGACY),
+                )
             if action == SmoothSpectrum.action:
                 return SmoothSpectrum(params["method"], params["window"], params.get("degree", 3))
             if action == Differentiate.action and params.get("x_unit") == "nm":
@@ -1933,8 +2286,9 @@ class AppController:
         if action == "按第一激子峰归一化":
             worst = 0.0
             checked = 0
+            method = str(params.get("method") or FIRST_PEAK_METHOD_LEGACY)
             for sp in targets:
-                det = detect_first_exciton_peak(sp.wl, sp.values)
+                det = detect_first_exciton_peak(sp.wl, sp.values, method=method)
                 if det is None:
                     continue
                 checked += 1

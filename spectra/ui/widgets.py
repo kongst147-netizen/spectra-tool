@@ -257,6 +257,7 @@ class ToolButton(tk.Canvas):
         self._pady_override = pady
         self._tooltip_text = tooltip
         self._tooltip = None
+        self._last_cfg_size: tuple[int, int] | None = None
 
         self._bg = parent_bg(parent, palette.surface)
         super().__init__(
@@ -485,7 +486,16 @@ class ToolButton(tk.Canvas):
         self._redraw()
 
     # ---------------------------------------------------------------- 事件
-    def _on_configure(self, _event=None) -> None:
+    def _on_configure(self, event=None) -> None:
+        if event is not None:
+            try:
+                size = (int(event.width), int(event.height))
+            except (AttributeError, TypeError, ValueError):
+                size = None
+            if size is not None:
+                if size == getattr(self, "_last_cfg_size", None):
+                    return
+                self._last_cfg_size = size
         self._redraw()
 
     def _on_enter(self, event=None) -> None:
@@ -615,7 +625,20 @@ class Kbd(tk.Canvas):
             highlightthickness=0,
             takefocus=0,
         )
-        self.bind("<Configure>", lambda _e: self._redraw(), add="+")
+        self._last_cfg_size: tuple[int, int] | None = None
+        self.bind("<Configure>", self._on_configure, add="+")
+        self._redraw()
+
+    def _on_configure(self, event=None) -> None:
+        if event is not None:
+            try:
+                size = (int(event.width), int(event.height))
+            except (AttributeError, TypeError, ValueError):
+                size = None
+            if size is not None:
+                if size == self._last_cfg_size:
+                    return
+                self._last_cfg_size = size
         self._redraw()
 
     def _colors(self) -> tuple[str, str, str | None]:
@@ -981,13 +1004,26 @@ class ScrollBar(tk.Canvas):
         self._hover = False
         self._drag: dict | None = None
         self._target = None
+        self._last_cfg_size: tuple[int, int] | None = None
         self.bind("<Enter>", self._on_enter, add="+")
         self.bind("<Leave>", self._on_leave, add="+")
         self.bind("<ButtonPress-1>", self._on_press, add="+")
         self.bind("<B1-Motion>", self._on_drag, add="+")
         self.bind("<ButtonRelease-1>", self._on_release, add="+")
-        self.bind("<Configure>", lambda _e: self._redraw(), add="+")
+        self.bind("<Configure>", self._on_configure, add="+")
         self.bind("<MouseWheel>", self._on_wheel, add="+")
+
+    def _on_configure(self, event=None) -> None:
+        if event is not None:
+            try:
+                size = (int(event.width), int(event.height))
+            except (AttributeError, TypeError, ValueError):
+                size = None
+            if size is not None:
+                if size == self._last_cfg_size:
+                    return
+                self._last_cfg_size = size
+        self._redraw()
 
     # ---------------------------------------------------------------- 接口
     def attach(self, widget) -> ScrollBar:
@@ -1272,12 +1308,25 @@ class Chip(tk.Canvas):
             cursor="hand2" if clickable or command else "",
         )
         self._hover = False
+        self._last_cfg_size: tuple[int, int] | None = None
         self._apply_metrics()
         if command or clickable:
             self.bind("<Button-1>", lambda _e: self._invoke(), add="+")
             self.bind("<Enter>", lambda _e: self._set_hover(True), add="+")
             self.bind("<Leave>", lambda _e: self._set_hover(False), add="+")
-        self.bind("<Configure>", lambda _e: self._redraw(), add="+")
+        self.bind("<Configure>", self._on_configure, add="+")
+        self._redraw()
+
+    def _on_configure(self, event=None) -> None:
+        if event is not None:
+            try:
+                size = (int(event.width), int(event.height))
+            except (AttributeError, TypeError, ValueError):
+                size = None
+            if size is not None:
+                if size == self._last_cfg_size:
+                    return
+                self._last_cfg_size = size
         self._redraw()
 
     def _apply_metrics(self) -> None:
@@ -1437,7 +1486,20 @@ class StatTile(tk.Canvas):
         self._val_font = theme.font_obj(FONT_DISPLAY, False, mono=True)
         self._unit_font = theme.font_obj(FONT_AUX)
         self._note_font = theme.font_obj(FONT_MICRO)
-        self.bind("<Configure>", lambda _e: self._redraw(), add="+")
+        self._last_cfg_size: tuple[int, int] | None = None
+        self.bind("<Configure>", self._on_configure, add="+")
+
+    def _on_configure(self, event=None) -> None:
+        if event is not None:
+            try:
+                size = (int(event.width), int(event.height))
+            except (AttributeError, TypeError, ValueError):
+                size = None
+            if size is not None:
+                if size == self._last_cfg_size:
+                    return
+                self._last_cfg_size = size
+        self._redraw()
 
     def set_data(
         self,
@@ -1919,7 +1981,16 @@ class SegmentedControl(tk.Canvas):
             self._hover = None
             self._redraw()
 
-    def _on_configure(self, _event=None) -> None:
+    def _on_configure(self, event=None) -> None:
+        if event is not None:
+            try:
+                size = (int(event.width), int(event.height))
+            except (AttributeError, TypeError, ValueError):
+                size = None
+            if size is not None:
+                if size == getattr(self, "_last_cfg_size", None):
+                    return
+                self._last_cfg_size = size
         self._redraw()
 
     def _redraw(self) -> None:
@@ -2399,7 +2470,16 @@ class GradientStrip(tk.Canvas):
         self._redraw()
 
     # ---------------------------------------------------------------- 绘制
-    def _on_configure(self, _event=None) -> None:
+    def _on_configure(self, event=None) -> None:
+        if event is not None:
+            try:
+                size = (int(event.width), int(event.height))
+            except (AttributeError, TypeError, ValueError):
+                size = None
+            if size is not None:
+                if size == getattr(self, "_last_cfg_size", None):
+                    return
+                self._last_cfg_size = size
         self._redraw()
 
     def _redraw(self) -> None:

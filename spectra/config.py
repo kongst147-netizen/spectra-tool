@@ -49,6 +49,9 @@ class AppConfig:
     # 用户是否在界面里主动切过语言：没切过就一直用代码里的默认值（英文），
     # 这样老版本留下的 "zh" 不会把升级后的用户锁在中文界面里。
     language_user_set: bool = False
+    # 第一激子峰自动寻峰方式（本地持久化）：
+    # d2_multiscale（方案 1，默认） | d2_red_edge_fit（方案 2） | legacy（经典）
+    first_peak_method: str = "d2_multiscale"
 
     def save_config(self, path: Path | None = None) -> None:
         """原子写入配置；任何 IO 失败都静默降级（配置丢了不影响使用）。"""
@@ -85,4 +88,6 @@ class AppConfig:
             cfg.language = "en"
         if not cfg.language_user_set:
             cfg.language = "en"
+        if cfg.first_peak_method not in ("d2_multiscale", "d2_red_edge_fit", "legacy"):
+            cfg.first_peak_method = "d2_multiscale"
         return cfg

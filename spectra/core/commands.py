@@ -17,7 +17,7 @@ import numpy as np
 
 from .._compat import zip_strict
 from . import operations as ops
-from .analysis import detect_first_exciton_peak
+from .analysis import FIRST_PEAK_METHOD_LEGACY, detect_first_exciton_peak
 from .model import Spectrum
 
 
@@ -246,6 +246,42 @@ class SubtractBaseline(Command):
 
 
 @dataclass(frozen=True)
+class SubtractReference(Command):
+    """扣参比背景：整体减去插值后的空白/溶剂参比光谱。"""
+
+    reference_name: str
+    reference_path: str = ""
+    scale: float = 1.0
+    ref_wl: tuple[float, ...] = field(default=(), repr=False)
+    ref_values: tuple[float, ...] = field(default=(), repr=False)
+    action: ClassVar[str] = "扣参比背景"
+
+    def apply(self, spectra: list[Spectrum]) -> CommandResult:
+        if not self.ref_wl or len(self.ref_wl) != len(self.ref_values):
+            raise ValueError("参比光谱数据为空或波长与强度长度不一致。")
+        rx = np.asarray(self.ref_wl, dtype=float)
+        ry = np.asarray(self.ref_values, dtype=float)
+        scale = float(self.scale)
+        changed = []
+        for sp in spectra:
+            if sp.name == self.reference_name and (sp.path or "") == self.reference_path:
+                continue
+            sp.replace_values(ops.apply_reference_subtract(sp.wl, sp.values, rx, ry, scale))
+            changed.append(sp.id)
+        return CommandResult(
+            changed=changed,
+            params={
+                "reference_name": self.reference_name,
+                "reference_path": self.reference_path,
+                "scale": scale,
+            },
+        )
+
+    def detail(self, result: CommandResult) -> str:
+        return f"减去参比光谱 {self.reference_name}（×{self.scale:.6g}）"
+
+
+@dataclass(frozen=True)
 class OffsetBy(Command):
     """上下平移：整体加上 delta（v1 apply_offset）。"""
 
@@ -329,6 +365,7 @@ class FirstPeakNormalize(Command):
     # 归一化依赖"检测到的峰高"，若原始数据被改动/算法升级，重新检测会得到不同的商；
     # 用记录值才能还原"当时的处理"，同时也能让脚本复现与应用内重放逐点一致。
     refs: dict | None = None
+    method: str = FIRST_PEAK_METHOD_LEGACY
 
     def apply(self, spectra: list[Spectrum]) -> CommandResult:
         recorded = dict(self.refs or {})
@@ -344,7 +381,7 @@ class FirstPeakNormalize(Command):
                 sp.replace_values(np.array(sp.values, dtype=float, copy=True) / ref)
                 changed.append(sp.id)
                 continue
-            det = detect_first_exciton_peak(sp.wl, sp.values)
+            det = detect_first_exciton_peak(sp.wl, sp.values, method=self.method)
             if det is None:
                 failed.append(sp.name)
                 continue
@@ -355,9 +392,12 @@ class FirstPeakNormalize(Command):
             refs[sp.name] = float(det.ref_value)
             sp.replace_values(np.array(sp.values, dtype=float, copy=True) / det.ref_value)
             changed.append(sp.id)
+        params: dict = {"peaks": peaks, "refs": refs}
+        if self.method != FIRST_PEAK_METHOD_LEGACY:
+            params["method"] = self.method
         return CommandResult(
             changed=changed,
-            params={"peaks": peaks, "refs": refs},
+            params=params,
             per_spectrum={"failed": failed},
         )
 

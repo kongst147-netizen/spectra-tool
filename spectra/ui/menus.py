@@ -221,6 +221,32 @@ class MenuMixin:
             item(i18n.t("上下平移…"), self._offset, icon="move-vertical"),
             item(i18n.t("800nm 突跃矫正"), self._jump_fix, icon="jump"),
             item(i18n.t("按第一激子峰归一化"), self._first_peak, icon="peak"),
+            submenu(
+                i18n.tr("第一激子峰寻峰方式", "First-peak detection method"),
+                [
+                    radio(
+                        i18n.tr(
+                            "能量域多尺度二阶导（推荐）", "Multi-scale 2nd Deriv (Recommended)"
+                        ),
+                        lambda: self._set_first_peak_method("d2_multiscale"),
+                        checked=lambda: self.controller.first_peak_method() == "d2_multiscale",
+                    ),
+                    radio(
+                        i18n.tr(
+                            "二阶导 + 红边高斯精修（弱肩峰）",
+                            "2nd Deriv + Red-Edge Gaussian Fit",
+                        ),
+                        lambda: self._set_first_peak_method("d2_red_edge_fit"),
+                        checked=lambda: self.controller.first_peak_method() == "d2_red_edge_fit",
+                    ),
+                    radio(
+                        i18n.tr("经典综合（原谱极大 + 二阶差分）", "Classic (Peak + 2nd Diff)"),
+                        lambda: self._set_first_peak_method("legacy"),
+                        checked=lambda: self.controller.first_peak_method() == "legacy",
+                    ),
+                ],
+                icon="settings",
+            ),
             item(i18n.t("平滑…"), self._smooth, icon="wave"),
             item(i18n.t("微分…"), self._differentiate, icon="wave"),
             sep(),

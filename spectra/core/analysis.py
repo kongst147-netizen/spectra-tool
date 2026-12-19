@@ -7,9 +7,19 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
+
+FIRST_PEAK_METHOD_LEGACY = "legacy"
+FIRST_PEAK_METHOD_D2_MULTISCALE = "d2_multiscale"
+FIRST_PEAK_METHOD_D2_RED_EDGE_FIT = "d2_red_edge_fit"
+FIRST_PEAK_METHODS = (
+    FIRST_PEAK_METHOD_D2_MULTISCALE,
+    FIRST_PEAK_METHOD_D2_RED_EDGE_FIT,
+    FIRST_PEAK_METHOD_LEGACY,
+)
 
 # ================= 第一激子峰识别的稳健性参数（v1 原值）=================
 # 【策略】严格按位置：从长波到短波扫描，第一个"合格"峰即为第一激子峰，
@@ -148,8 +158,413 @@ class FirstPeak:
     snr: float  # 显著度（二阶导数候选时为 d² 信噪比，否则 prom/sigma，sigma<=0 时 inf）
 
 
-def detect_first_exciton_peak(x: np.ndarray, y: np.ndarray) -> FirstPeak | None:
+def _gauss_derivs(
+    y: np.ndarray, dE: float, sigma_eV: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """解析高斯核卷积：同时计算平滑谱 y_s、一阶导 dA/dE、负二阶导 -d²A/dE² 与 k2 噪声放大因子 ||k2||₂。
+
+    注意 np.convolve(padded, k, mode="valid") 会翻转核 k：
+      - k1 = -(u / sigma²) * g：对 y = E 卷积得 +1（上升沿 d1 > 0）；
+      - k2 = ((u² - sigma²) / sigma⁴) * g：零均值对称核，对 -0.5*(E-E0)² 卷积取负得 +1。
+    """
+    half = max(3, int(math.ceil(4.0 * sigma_eV / dE)))
+    # 边界保护：防止超短数组 pad 超过有效范围（reflect 要求 pad < len）
+    half = min(half, max(1, y.size - 1))
+    u = np.arange(-half, half + 1, dtype=float) * dE
+    g = np.exp(-0.5 * (u / sigma_eV) ** 2)
+    g /= float(np.sum(g))
+    k1 = -(u / (sigma_eV**2)) * g
+    # 离散核精确归一：确保 y = E 时卷积结果严格为 +1.0
+    k1_norm = float(-np.sum(u * k1))
+    if abs(k1_norm) > 1e-18:
+        k1 = k1 / k1_norm
+    k2 = ((u**2 - sigma_eV**2) / (sigma_eV**4)) * g
+    k2 = k2 - float(np.mean(k2))
+    k2_norm = float(0.5 * np.sum((u**2) * k2))
+    if abs(k2_norm) > 1e-18:
+        k2 = k2 / k2_norm
+    k2_l2 = float(np.linalg.norm(k2))
+    padded = np.pad(y, half, mode="reflect")
+    y_s = np.convolve(padded, g, mode="valid")
+    d1 = np.convolve(padded, k1, mode="valid")
+    nd2 = -np.convolve(padded, k2, mode="valid")
+    return y_s, d1, nd2, k2_l2
+
+
+def _mad_sigma(arr: np.ndarray) -> float:
+    if arr.size == 0:
+        return 0.0
+    med = float(np.median(arr))
+    return 1.4826 * float(np.median(np.abs(arr - med)))
+
+
+def _d2_multiscale_locate(x: np.ndarray, y: np.ndarray) -> dict | None:
+    """方案 1 核心定位：800nm 突跃免疫 → 能量域重采样 → 多尺度高斯二阶导追踪 → 物理门控。"""
+    wl_raw = np.asarray(x, dtype=float)
+    val_raw = np.asarray(y, dtype=float)
+    if wl_raw.size != val_raw.size or wl_raw.size < 12:
+        return None
+    valid = np.isfinite(wl_raw) & np.isfinite(val_raw) & (wl_raw > 0.0)
+    if int(np.count_nonzero(valid)) < 12:
+        return None
+    wl = wl_raw[valid]
+    val = val_raw[valid]
+    order = np.argsort(wl)
+    wl = wl[order]
+    val = val[order]
+    # 去除重复波长点（np.interp 需严格单调）
+    keep = np.concatenate(([True], np.diff(wl) > 0.0))
+    wl = wl[keep]
+    val = val[keep]
+    if wl.size < 12:
+        return None
+
+    # 800nm 突跃免疫（仅在内部副本修正，不修改原始数据）：
+    # 仅在确有显著台阶时消除，避免影响正常光谱斜率
+    val_work = val.copy()
+    if float(wl[0]) <= 795.0 and float(wl[-1]) >= 805.0:
+        jump = float(np.interp(799.0, wl, val_work) - np.interp(800.0, wl, val_work))
+        left_grid = np.arange(785.0, 798.0, 1.0)
+        right_grid = np.arange(803.0, 816.0, 1.0)
+        step_l = np.abs(np.diff(np.interp(left_grid, wl, val_work)))
+        step_r = np.abs(np.diff(np.interp(right_grid, wl, val_work)))
+        steps = np.concatenate((step_l, step_r))
+        med_step = float(np.median(steps)) if steps.size else 0.0
+        val_span = float(np.max(val_work) - np.min(val_work))
+        if abs(jump) > max(6.0 * med_step, 0.03 * val_span) and val_span > 0:
+            val_work[wl <= 799.0] = val_work[wl <= 799.0] - jump
+
+    # 转换到均匀能量网格 (eV)：激子峰在能量轴上近似对称
+    E_asc = (1240.0 / wl)[::-1]
+    y_asc = val_work[::-1]
+    span_E = float(E_asc[-1] - E_asc[0])
+    if not np.isfinite(span_E) or span_E <= 1e-6:
+        return None
+    npts = int(min(max(round(span_E / 0.002) + 1, 120), 2500))
+    E_grid = np.linspace(float(E_asc[0]), float(E_asc[-1]), npts)
+    y_E = np.interp(E_grid, E_asc, y_asc)
+    dE = float(E_grid[1] - E_grid[0])
+    if dE <= 0:
+        return None
+
+    # 噪声估计（二阶差分 MAD）+ 轻度中值去尖刺
+    if npts >= 5:
+        d2_raw = np.diff(y_E, n=2)
+        sigma_E = _mad_sigma(d2_raw) / math.sqrt(6.0)
+    else:
+        sigma_E = 0.0
+    w_med = int(round(0.012 / dE)) | 1
+    w_med = max(3, min(11, w_med))
+    y_clean = _median_filter(y_E, w_med)
+
+    # 长波末端（低能端）基线与吸收边（onset）门控
+    tail_n = max(10, int(round(0.12 * npts)))
+    tail = y_clean[:tail_n]
+    y_tail = float(np.median(tail))
+    sigma_tail = max(sigma_E, _mad_sigma(tail))
+    rng = float(np.max(y_clean) - y_tail)
+    if rng <= 0:
+        return None
+    net_y = y_clean - y_tail
+    net_min = max(5.0 * sigma_tail, 0.04 * rng)
+
+    # 多尺度高斯导数：按能量尺度定义，若扫描窗口很窄则等比缩小
+    scale_ratio = min(1.0, span_E / 0.5)
+    s_fine = max(0.008, 0.022 * scale_ratio)
+    s_mid = max(0.015, 0.040 * scale_ratio)
+    s_coarse = max(0.025, 0.068 * scale_ratio)
+
+    _ys_f, d1_fine, nd2_fine, l2_f = _gauss_derivs(y_clean, dE, s_fine)
+    _ys_m, d1_mid, nd2_mid, l2_m = _gauss_derivs(y_clean, dE, s_mid)
+    _ys_c, _d1_c, nd2_coarse, l2_c = _gauss_derivs(y_clean, dE, s_coarse)
+
+    # 噪声传播 σ_d2 = σ_E · ||k2||₂（避免峰占满窗口或陡峭背景把 MAD(nd2) 虚高）
+    sigma_d2_f = sigma_E * l2_f
+    sigma_d2_m = sigma_E * l2_m
+    sigma_d2_c = sigma_E * l2_c
+    max_nd2_f = float(np.max(nd2_fine))
+    max_nd2_m = float(np.max(nd2_mid))
+    max_nd2_c = float(np.max(nd2_coarse))
+    if max_nd2_m <= 0:
+        return None
+
+    max_span = max(int(round(0.35 * npts)), 8)
+    margin_low = max(2, int(round(0.01 * npts)))
+    margin_high = max(2, int(round(0.02 * npts)))
+    flank = max(2, int(round(1.5 * s_mid / dE)))
+    win_f = max(3, int(round(1.5 * s_mid / dE)))
+    win_c = max(4, int(round(2.0 * s_coarse / dE)))
+
+    thr_m = max(5.0 * sigma_d2_m, 0.05 * max_nd2_m)
+    thr_f = max(4.5 * sigma_d2_f, 0.04 * max_nd2_f)
+    thr_c = max(3.5 * sigma_d2_c, 0.05 * max(max_nd2_c, 0.0))
+
+    def _has_local_max(arr: np.ndarray, center: int, half_w: int, thr: float) -> int | None:
+        lo = max(1, center - half_w)
+        hi = min(npts - 1, center + half_w + 1)
+        best_idx = None
+        best_prom = -1.0
+        for k in range(lo, hi):
+            if arr[k] >= arr[k - 1] and arr[k] > arr[k + 1]:
+                prom = _peak_prominence(arr, k, max_span)
+                if prom >= thr and prom > best_prom:
+                    best_prom = prom
+                    best_idx = k
+        return best_idx
+
+    chosen_mid = None
+    chosen_fine = None
+    chosen_prom_m = 0.0
+
+    # 严格由低能量（长波）向高能量（短波）扫描，命中第一个通过多尺度+物理门控的谷
+    for i in range(margin_low, npts - margin_high):
+        if nd2_mid[i] < nd2_mid[i - 1] or nd2_mid[i] <= nd2_mid[i + 1]:
+            continue
+        prom_m = _peak_prominence(nd2_mid, i, max_span)
+        if prom_m < thr_m:
+            continue
+        # 吸收边门控：排除长波平坦区的噪声小坑
+        if float(net_y[i]) < net_min:
+            continue
+        # 红边上升沿检查：真第一激子峰低能侧必须有正的 dA/dE
+        if float(np.max(d1_mid[max(0, i - flank) : i + 1])) <= 0.0:
+            continue
+        # 多尺度一致性：细尺度须有对应峰，粗尺度须持续显著（或中+细信噪比极强）
+        j_fine = _has_local_max(nd2_fine, i, win_f, thr_f)
+        if j_fine is None:
+            continue
+        prom_f = _peak_prominence(nd2_fine, j_fine, max_span)
+        j_coarse = _has_local_max(nd2_coarse, i, win_c, thr_c)
+        strong_pair = (
+            sigma_d2_m > 0
+            and sigma_d2_f > 0
+            and prom_m >= 8.0 * sigma_d2_m
+            and prom_f >= 6.0 * sigma_d2_f
+        )
+        if j_coarse is None and not strong_pair:
+            continue
+        chosen_mid = i
+        chosen_fine = j_fine
+        chosen_prom_m = prom_m
+        break
+
+    if chosen_mid is None or chosen_fine is None:
+        return None
+
+    # 细尺度抛物线 3 点精修二阶导极值位置
+    j = chosen_fine
+    peak_E_d2 = float(E_grid[j])
+    if 0 < j < npts - 1:
+        y0, y1, y2 = float(nd2_fine[j - 1]), float(nd2_fine[j]), float(nd2_fine[j + 1])
+        denom = y0 - 2.0 * y1 + y2
+        if abs(denom) > 1e-18:
+            delta = 0.5 * (y0 - y2) / denom
+            delta = max(-0.5, min(0.5, delta))
+            peak_E_d2 = float(E_grid[j] + delta * dE)
+
+    # 判断是否为孤立真峰（细尺度 dA/dE 附近有 + -> - 过零点）还是纯肩峰
+    zr = max(1, int(round(0.8 * s_fine / dE)))
+    lo_z = max(0, j - zr)
+    hi_z = min(npts - 2, j + zr)
+    best_zero = None
+    best_dist = float("inf")
+    for k in range(lo_z, hi_z + 1):
+        a, b = float(d1_fine[k]), float(d1_fine[k + 1])
+        if a >= 0.0 and b < 0.0 and (a - b) > 0:
+            frac = a / (a - b)
+            ez = float(E_grid[k] + frac * dE)
+            dist = abs(ez - peak_E_d2)
+            if dist < best_dist:
+                best_dist = dist
+                best_zero = ez
+    if best_zero is not None:
+        peak_E = best_zero
+        is_shoulder = False
+    else:
+        peak_E = peak_E_d2
+        is_shoulder = True
+
+    if peak_E <= 0 or not np.isfinite(peak_E):
+        return None
+
+    # 由中尺度 -d² 峰半高宽估算初始 HWHM (eV)
+    half_lvl = float(nd2_mid[chosen_mid] - 0.5 * chosen_prom_m)
+    l_idx = r_idx = chosen_mid
+    while l_idx > 0 and nd2_mid[l_idx] > half_lvl:
+        l_idx -= 1
+    while r_idx < npts - 1 and nd2_mid[r_idx] > half_lvl:
+        r_idx += 1
+    # 高斯 -d² 中心主瓣半高全宽约为 1.077 * sigma_gauss，这里直接取保守 HWHM 估计
+    hwhm_eV = max(0.015, min(0.18, 0.75 * float(E_grid[r_idx] - E_grid[l_idx])))
+    peak_nm = 1240.0 / peak_E
+    snr = float("inf") if sigma_d2_m <= 0 else float(chosen_prom_m / sigma_d2_m)
+    return {
+        "peak_eV": peak_E,
+        "peak_nm": float(peak_nm),
+        "hwhm_eV": hwhm_eV,
+        "snr": snr,
+        "is_shoulder": is_shoulder,
+        "wl": wl,
+        "val": val,
+        "E_grid": E_grid,
+        "y_clean": y_clean,
+        "dE": dE,
+    }
+
+
+def _ref_value_for_peak(
+    wl: np.ndarray,
+    val: np.ndarray,
+    peak_nm: float,
+    peak_eV: float,
+    hwhm_eV: float,
+    is_shoulder: bool,
+) -> float:
+    if is_shoulder:
+        return float(np.interp(peak_nm, wl, val))
+    half_nm = min(3.0, max(0.5, 0.25 * (peak_nm * hwhm_eV / max(peak_eV, 1e-6))))
+    mask = (wl >= peak_nm - half_nm) & (wl <= peak_nm + half_nm)
+    if np.any(mask):
+        return float(np.max(val[mask]))
+    return float(np.interp(peak_nm, wl, val))
+
+
+def _detect_first_peak_d2_multiscale(x: np.ndarray, y: np.ndarray) -> FirstPeak | None:
+    """方案 1：能量域多尺度高斯二阶导 + 吸收边门控 + 800nm 突跃免疫。"""
+    loc = _d2_multiscale_locate(x, y)
+    if loc is None:
+        return None
+    ref_val = _ref_value_for_peak(
+        loc["wl"],
+        loc["val"],
+        loc["peak_nm"],
+        loc["peak_eV"],
+        loc["hwhm_eV"],
+        loc["is_shoulder"],
+    )
+    return FirstPeak(peak_nm=loc["peak_nm"], ref_value=ref_val, snr=loc["snr"])
+
+
+def _eval_varpro_gauss(
+    Ew: np.ndarray, yw: np.ndarray, E0: float, mu: float, s: float
+) -> tuple[float, tuple[float, float, float, float]]:
+    """Variable Projection 评估：y ≈ A * exp(-0.5*((E-mu)/s)²) + b0 + b1*d + b2*d²，要求 A > 0。
+
+    用二次多项式局部背景吸收陡峭带间吸收边/散射尾的曲率，避免线性背景把肩峰高斯推向高能端。
+    """
+    d = Ew - E0
+    g = np.exp(-0.5 * ((Ew - mu) / s) ** 2)
+    design = np.column_stack((g, np.ones_like(Ew), d, d**2))
+    coef, *_ = np.linalg.lstsq(design, yw, rcond=None)
+    amp, b0, b1, b2 = float(coef[0]), float(coef[1]), float(coef[2]), float(coef[3])
+    if amp <= 0.0 or not (
+        np.isfinite(amp) and np.isfinite(b0) and np.isfinite(b1) and np.isfinite(b2)
+    ):
+        return float("inf"), (0.0, 0.0, 0.0, 0.0)
+    resid = yw - (amp * g + b0 + b1 * d + b2 * (d**2))
+    return float(np.dot(resid, resid)), (amp, b0, b1, b2)
+
+
+def _detect_first_peak_red_edge_fit(x: np.ndarray, y: np.ndarray) -> FirstPeak | None:
+    """方案 2：方案 1 粗定位 + 低能红边半高斯与线性背景 Variable-Projection 精修。"""
+    loc = _d2_multiscale_locate(x, y)
+    if loc is None:
+        return None
+    base_ref = _ref_value_for_peak(
+        loc["wl"],
+        loc["val"],
+        loc["peak_nm"],
+        loc["peak_eV"],
+        loc["hwhm_eV"],
+        loc["is_shoulder"],
+    )
+    fallback = FirstPeak(peak_nm=loc["peak_nm"], ref_value=base_ref, snr=loc["snr"])
+
+    E0 = float(loc["peak_eV"])
+    w0 = float(loc["hwhm_eV"])
+    E_grid = loc["E_grid"]
+    y_clean = loc["y_clean"]
+
+    lo_E = E0 - 2.6 * w0
+    hi_E = E0 + 0.75 * w0
+    mask = (E_grid >= lo_E) & (E_grid <= hi_E)
+    Ew = E_grid[mask]
+    yw = y_clean[mask]
+    if Ew.size < 10:
+        return fallback
+
+    sst = float(np.sum((yw - float(np.mean(yw))) ** 2))
+    if sst <= 0:
+        return fallback
+
+    mu_min = E0 - 0.8 * w0
+    mu_max = E0 + 0.8 * w0
+    s_min = max(0.012, 0.4 * w0)
+    s_max = min(0.25, 2.2 * w0)
+    if s_max <= s_min or mu_max <= mu_min:
+        return fallback
+
+    best_sse = float("inf")
+    best_mu = E0
+    best_s = max(s_min, min(s_max, w0))
+    best_amp = 0.0
+
+    cur_mu_lo, cur_mu_hi = mu_min, mu_max
+    cur_s_lo, cur_s_hi = s_min, s_max
+    for stage, (n_mu, n_s) in enumerate(((15, 11), (11, 9), (9, 7))):
+        mus = np.linspace(cur_mu_lo, cur_mu_hi, n_mu)
+        ss = np.linspace(cur_s_lo, cur_s_hi, n_s)
+        for mu in mus:
+            for s in ss:
+                sse, (amp, _b0, _b1, _b2) = _eval_varpro_gauss(Ew, yw, E0, float(mu), float(s))
+                if sse < best_sse:
+                    best_sse = sse
+                    best_mu = float(mu)
+                    best_s = float(s)
+                    best_amp = amp
+        if not np.isfinite(best_sse):
+            return fallback
+        if stage < 2:
+            half_mu = (cur_mu_hi - cur_mu_lo) / 6.0
+            half_s = (cur_s_hi - cur_s_lo) / 6.0
+            cur_mu_lo = max(mu_min, best_mu - half_mu)
+            cur_mu_hi = min(mu_max, best_mu + half_mu)
+            cur_s_lo = max(s_min, best_s - half_s)
+            cur_s_hi = min(s_max, best_s + half_s)
+
+    r2 = 1.0 - best_sse / sst
+    tol = 0.02 * (mu_max - mu_min)
+    if r2 < 0.85 or best_amp <= 0 or not (mu_min + tol < best_mu < mu_max - tol):
+        return fallback
+
+    peak_nm = 1240.0 / best_mu
+    ref_val = _ref_value_for_peak(
+        loc["wl"], loc["val"], peak_nm, best_mu, best_s, loc["is_shoulder"]
+    )
+    return FirstPeak(peak_nm=float(peak_nm), ref_value=float(ref_val), snr=loc["snr"])
+
+
+def detect_first_exciton_peak(
+    x: np.ndarray, y: np.ndarray, *, method: str = FIRST_PEAK_METHOD_LEGACY
+) -> FirstPeak | None:
     """稳健识别第一激子吸收峰（最低能量 = 最长波长的显著峰）。
+
+    支持三种算法：
+      - "legacy"（默认，保持与 v1 黄金值完全一致）：原谱局部极大 + 二阶差分补充；
+      - "d2_multiscale"（方案 1）：能量域多尺度高斯二阶导 + 吸收边门控 + 800nm 突跃免疫；
+      - "d2_red_edge_fit"（方案 2）：方案 1 粗定位 + 红边高斯与线性背景精修拟合。
+    """
+    if method == FIRST_PEAK_METHOD_D2_MULTISCALE:
+        return _detect_first_peak_d2_multiscale(x, y)
+    if method == FIRST_PEAK_METHOD_D2_RED_EDGE_FIT:
+        return _detect_first_peak_red_edge_fit(x, y)
+    if method == FIRST_PEAK_METHOD_LEGACY:
+        return _detect_first_peak_legacy(x, y)
+    raise ValueError(f"Unknown first peak method: {method}")
+
+
+def _detect_first_peak_legacy(x: np.ndarray, y: np.ndarray) -> FirstPeak | None:
+    """经典综合算法（v1 原样保留）：原谱局部极大 + 二阶差分候选峰。
 
     抗噪 / 抗坏点措施：
     1) 重采样到均匀网格，避免原始采样间隔不均造成伪极值；

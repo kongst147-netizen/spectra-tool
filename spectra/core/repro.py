@@ -71,6 +71,7 @@ OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reproduced")
 def main():
     data = {}
     derivatives = {}
+    ref_cache = {}
     for name, path in PLAN["files"].items():
         try:
             series = load_spectra(path)
@@ -151,6 +152,36 @@ def main():
                     derivatives[name] = apply_scale(wl, derivatives[name], factor)
             elif action == "扣基线":
                 val = apply_baseline(wl, val, float(params["wave_nm"]))
+            elif action == "扣参比背景":
+                ref_name = params.get("reference_name", "")
+                ref_path = params.get("reference_path", "")
+                scale = float(params.get("scale", 1.0))
+                ref_key = (ref_name, ref_path)
+                if ref_key not in ref_cache:
+                    if ref_path and os.path.isfile(ref_path):
+                        ref_series = load_spectra(ref_path)
+                        ref_pick = None
+                        for item in ref_series:
+                            if item.name == ref_name:
+                                ref_pick = item
+                                break
+                        if ref_pick is None and ref_series:
+                            ref_pick = ref_series[0]
+                        if ref_pick is not None:
+                            ref_cache[ref_key] = (
+                                np.asarray(ref_pick.wl, dtype=float),
+                                np.asarray(ref_pick.values, dtype=float),
+                            )
+                    elif ref_name in data:
+                        ref_cache[ref_key] = (
+                            np.array(data[ref_name][0], dtype=float, copy=True),
+                            np.array(data[ref_name][1], dtype=float, copy=True),
+                        )
+                if ref_key not in ref_cache:
+                    print(f"  ! 无法加载参比光谱 {ref_name}（{ref_path}），跳过 {name}")
+                    continue
+                ref_wl, ref_val = ref_cache[ref_key]
+                val = apply_reference_subtract(wl, val, ref_wl, ref_val, scale)
             elif action == "上下平移":
                 val = apply_offset(wl, val, float(params["delta"]))
             elif action == "800nm 突跃矫正":

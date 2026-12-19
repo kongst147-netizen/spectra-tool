@@ -281,8 +281,8 @@ class RenderMixin:
                     color=color,
                     linewidth=CURVE_WIDTH,
                     alpha=CURVE_DIM_ALPHA if self._dimmed else 1.0,
-                    solid_capstyle="round",
-                    solid_joinstyle="round",
+                    solid_capstyle="butt",
+                    solid_joinstyle="miter",
                     zorder=2.0,
                     label=s.name,
                 )
@@ -391,8 +391,8 @@ class RenderMixin:
                         color=base.get_color(),
                         linewidth=CURVE_SELECTED_WIDTH,
                         alpha=1.0,
-                        solid_capstyle="round",
-                        solid_joinstyle="round",
+                        solid_capstyle="butt",
+                        solid_joinstyle="miter",
                         zorder=3.5,
                         animated=True,
                         label="_nolegend_",
@@ -428,6 +428,9 @@ class RenderMixin:
         if not changed and not created:
             return
         if self._bg is not None:
+            rebuild = getattr(self, "_rebuild_stable_bg", None)
+            if rebuild is not None:
+                rebuild()
             self._blit_dynamic()
         else:
             self._invalidate_bg()
@@ -617,7 +620,7 @@ class RenderMixin:
             width = 0
         if width < 120:
             width = 1400
-        target = max(200, min(2 * width, 12000))
+        target = max(200, min(2 * width, 4000))
         n_visible = sum(1 for s in self._spectra if s.visible)
         if n_visible > 1:
             target = min(target, max(300, DISPLAY_POINT_BUDGET // (2 * n_visible)))
@@ -692,7 +695,10 @@ class RenderMixin:
             ax.set_yscale("linear")
 
         for axis in (ax.xaxis, ax.yaxis):
-            if self._y_log and axis is ax.yaxis:
+            if not self._show_grid:
+                # 网格关闭时次刻度不可见（length=0），用 NullLocator 免除每次 draw 里的无效布局/绘制
+                axis.set_minor_locator(mticker.NullLocator())
+            elif self._y_log and axis is ax.yaxis:
                 axis.set_minor_locator(mticker.LogLocator(base=10.0, subs=(2, 3, 4, 5, 6, 7, 8, 9)))
             else:
                 axis.set_minor_locator(mticker.AutoMinorLocator(5))

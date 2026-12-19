@@ -37,6 +37,7 @@ Repository = "https://github.com/kongst147-netizen/spectra-tool"
 
 [project.scripts]
 spectra = "spectra.app:main"
+spectra-mcp = "spectra.mcp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["spectra*"]

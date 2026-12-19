@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import time
 import tkinter as tk
+from types import SimpleNamespace
 
 import numpy as np
 from matplotlib.colors import to_rgba
@@ -92,7 +93,7 @@ class InteractionMixin:
                 pass
 
     def _on_draw(self, event=None) -> None:
-        """整图重绘后缓存背景，并把动画图元画进同一帧。
+        """整图重绘后缓存两层背景：_bg（纯静态底图）与 _stable_bg（含选中线和 FWHM 标注）。
 
         TkAgg 在 Figure.draw() 结束时会自己 blit 一次，这里只把动态图元
         draw_artist 到缓冲区、不再重复 blit，避免一次重绘刷两遍整图。
@@ -103,29 +104,99 @@ class InteractionMixin:
             self._bg = self.canvas.copy_from_bbox(self.fig.bbox)
         except (ValueError, RuntimeError, tk.TclError):
             self._bg = None
+            self._stable_bg = None
             self._dynamic_drawn = False
             return
-        self._dynamic_drawn = self._paint_dynamic()
+        if self._drag.get("tool"):
+            self._stable_bg = None
+            self._dynamic_drawn = self._paint_drag_frame()
+        else:
+            self._rebuild_stable_bg()
+            self._dynamic_drawn = self._paint_ephemeral_frame()
+
+    def _stable_overlay_artists(self) -> list:
+        """拖动选框/十字线/竖线期间保持不变的动画叠加层（选中线 + FWHM 标注）。"""
+        artists = list(self._sel_lines.values())
+        artists.extend(self._fwhm_artists)
+        return [a for a in artists if a is not None]
+
+    def _ephemeral_artists(self) -> list:
+        """高频变化的临时交互图元（选框 / 竖线 / 十字光标 / 吸附点）。"""
+        return [
+            a
+            for a in (
+                self._selection_rect,
+                self._vline,
+                self._xhair_v,
+                self._xhair_h,
+                self._vline_text,
+                self._xhair_text,
+                self._pick_dot,
+            )
+            if a is not None
+        ]
+
+    def _dragged_line_artists(self) -> list:
+        """拖动曲线预览期间标成 animated 的基础曲线。"""
+        return [line for line in self._lines.values() if line is not None and line.get_animated()]
 
     def _dynamic_artists(self) -> list:
-        """按绘制顺序返回动画图元：被拖动的曲线 → 选中高亮 → 标注 → 光标/标签。
-
-        顺序即层级：动画图元不参与 zorder 排序（它们是在背景之上单独绘制的），
-        所以测量文字、竖线、十字光标必须排在曲线后面，否则会被曲线盖住。
-        """
+        """兼容入口：按层级返回全部动画图元。"""
         artists = [self._selection_rect]
-        artists.extend(line for line in self._lines.values() if line.get_animated())
-        artists.extend(self._sel_lines.values())  # 选中高亮叠加线
-        artists.extend(self._fwhm_artists)  # FWHM 标注要压在所有曲线上
+        artists.extend(self._dragged_line_artists())
+        artists.extend(self._stable_overlay_artists())
         artists.extend((self._vline, self._xhair_v, self._xhair_h))
         artists.extend((self._vline_text, self._xhair_text, self._pick_dot))
         return [a for a in artists if a is not None]
 
-    def _paint_dynamic(self) -> bool:
-        """把可见动态图元画到 Agg 缓冲区；返回是否画了东西。"""
+    def _rebuild_stable_bg(self) -> None:
+        """把选中高亮线与 FWHM 标注烘焙到 _stable_bg，避免交互时反复栅格化。"""
+        if self._bg is None:
+            self._stable_bg = None
+            return
+        stable = [a for a in self._stable_overlay_artists() if a.get_visible()]
+        if not stable:
+            self._stable_bg = self._bg
+            return
+        try:
+            self.canvas.restore_region(self._bg)
+            for artist in stable:
+                try:
+                    self.ax.draw_artist(artist)
+                except (ValueError, RuntimeError):
+                    continue
+            self._stable_bg = self.canvas.copy_from_bbox(self.fig.bbox)
+        except (ValueError, RuntimeError, tk.TclError):
+            self._stable_bg = self._bg
+
+    def _paint_ephemeral_frame(self) -> bool:
+        """在 _stable_bg 之上仅绘制临时交互图元。"""
         if self._bg is None:
             return False
-        artists = [a for a in self._dynamic_artists() if a.get_visible()]
+        if getattr(self, "_stable_bg", None) is None:
+            self._rebuild_stable_bg()
+        base = getattr(self, "_stable_bg", None) or self._bg
+        artists = [a for a in self._ephemeral_artists() if a.get_visible()]
+        try:
+            self.canvas.restore_region(base)
+            for artist in artists:
+                try:
+                    self.ax.draw_artist(artist)
+                except (ValueError, RuntimeError):
+                    continue
+            return bool(artists)
+        except (ValueError, RuntimeError, tk.TclError):
+            self._bg = None
+            self._stable_bg = None
+            return False
+
+    def _paint_drag_frame(self) -> bool:
+        """拖动曲线预览帧：从纯静态 _bg 重绘被拖动曲线 + 标注 + 临时图元。"""
+        if self._bg is None:
+            return False
+        artists = [a for a in self._dragged_line_artists() if a.get_visible()]
+        artists.extend(a for a in self._fwhm_artists if a is not None and a.get_visible())
+        artists.extend(a for a in self._ephemeral_artists() if a.get_visible())
         if not artists:
             return False
         try:
@@ -138,7 +209,21 @@ class InteractionMixin:
             return True
         except (ValueError, RuntimeError, tk.TclError):
             self._bg = None
+            self._stable_bg = None
             return False
+
+    def _paint_dynamic(self) -> bool:
+        """把当前帧动态图元画到 Agg 缓冲区；返回是否画了东西。"""
+        if self._drag.get("tool"):
+            return self._paint_drag_frame()
+        return self._paint_ephemeral_frame()
+
+    def _blit_bbox(self):
+        """只有竖线顶部标签可能越出 ax.bbox 时才 blit 整个 fig.bbox。"""
+        vline_text = getattr(self, "_vline_text", None)
+        if vline_text is not None and vline_text.get_visible():
+            return self.fig.bbox
+        return self.fig.bbox
 
     def _blit_dynamic(self) -> None:
         if self._exporting:
@@ -146,26 +231,106 @@ class InteractionMixin:
         if self._bg is None:
             self.canvas.draw_idle()
             return
-        if self._paint_dynamic():
-            try:
-                self.canvas.blit(self.fig.bbox)
-                self._dynamic_drawn = True
-            except (ValueError, RuntimeError, tk.TclError):
-                self._bg = None
-                self.canvas.draw_idle()
+        dragging = bool(self._drag.get("tool"))
+        had_dynamic = bool(self._dynamic_drawn)
+        has_dynamic = self._paint_drag_frame() if dragging else self._paint_ephemeral_frame()
+        if self._bg is None:
+            self.canvas.draw_idle()
             return
-        # 没有动态图元了：若上一帧画过十字线/选框，必须把背景恢复回去。
-        if self._dynamic_drawn:
+        if has_dynamic or had_dynamic:
             try:
-                self.canvas.restore_region(self._bg)
-                self.canvas.blit(self.fig.bbox)
+                self.canvas.blit(self._blit_bbox())
+                self._dynamic_drawn = has_dynamic
+                self._last_blit_t = time.perf_counter()
             except (ValueError, RuntimeError, tk.TclError):
                 self._bg = None
+                self._stable_bg = None
                 self.canvas.draw_idle()
-            self._dynamic_drawn = False
+
+    def _request_blit_dynamic(self) -> None:
+        """按 ~60 FPS 合并高频鼠标移动触发的 blit 请求。"""
+        if self._exporting:
+            return
+        if getattr(self, "_blit_job", None) is not None:
+            return
+        now = time.perf_counter()
+        elapsed = now - float(getattr(self, "_last_blit_t", 0.0))
+        if elapsed >= 0.016:
+            try:
+                self._blit_job = self.after_idle(self._flush_blit_dynamic)
+            except tk.TclError:
+                self._blit_dynamic()
+        else:
+            delay_ms = max(1, int((0.016 - elapsed) * 1000))
+            try:
+                self._blit_job = self.after(delay_ms, self._flush_blit_dynamic)
+            except tk.TclError:
+                self._blit_dynamic()
+
+    def _flush_blit_dynamic(self) -> None:
+        self._blit_job = None
+        if self._exporting:
+            return
+        self._blit_dynamic()
 
     def _invalidate_bg(self) -> None:
         self._bg = None
+        self._stable_bg = None
+
+    def _on_canvas_tk_resize(self, event=None) -> None:
+        """防抖版 TkAgg <Configure>：拖动边框/分栏期间不逐像素全量重绘。"""
+        if self._exporting or event is None:
+            return
+        try:
+            w, h = int(event.width), int(event.height)
+        except (AttributeError, TypeError, ValueError):
+            return
+        if w <= 1 or h <= 1:
+            return
+        if (w, h) == getattr(self, "_last_canvas_px", None):
+            return
+        self._pending_resize = (w, h)
+        job = getattr(self, "_resize_apply_job", None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except tk.TclError:
+                pass
+        try:
+            self._resize_apply_job = self.after(60, self._flush_resize)
+        except tk.TclError:
+            self._flush_resize()
+
+    def _flush_resize(self) -> None:
+        self._resize_apply_job = None
+        if self._exporting:
+            return
+        pending = getattr(self, "_pending_resize", None)
+        if not pending:
+            return
+        self._pending_resize = None
+        w, h = pending
+        if (w, h) == getattr(self, "_last_canvas_px", None):
+            return
+        self._last_canvas_px = (w, h)
+        if self._resize_job is not None:
+            try:
+                self.after_cancel(self._resize_job)
+            except tk.TclError:
+                pass
+            self._resize_job = None
+        orig = getattr(self, "_orig_canvas_resize", None)
+        if orig is not None:
+            try:
+                orig(SimpleNamespace(width=w, height=h))
+            except (ValueError, RuntimeError, tk.TclError):
+                pass
+        self._fit_margins()
+        if self._target_width() != self._last_width:
+            self._refresh_all_data()
+        self._refresh_marks()
+        self._invalidate_bg()
+        self.canvas.draw_idle()
 
     def _on_resize(self, event=None) -> None:
         if self._exporting:
@@ -175,7 +340,7 @@ class InteractionMixin:
                 self.after_cancel(self._resize_job)
             except tk.TclError:
                 pass
-        self._resize_job = self.after(120, self._after_resize)
+        self._resize_job = self.after(60, self._after_resize)
 
     def _after_resize(self) -> None:
         self._resize_job = None
@@ -273,7 +438,7 @@ class InteractionMixin:
             self._vline_nm = self._display_to_wl(float(event.xdata))
             self._sync_vline()
             self._emit_status(self._vline_status_text())
-            self._blit_dynamic()
+            self._request_blit_dynamic()
             return
         if event.inaxes != self.ax or event.xdata is None or event.ydata is None:
             was_visible = self._xhair_v.get_visible()
@@ -334,19 +499,66 @@ class InteractionMixin:
                 self.ax.set_ylim(ny0, ny1)
 
         self._view_locked = True
+        self._scrolling = True
+        self._schedule_scroll_preview()
+        self._schedule_scroll_settle()
+        self._emit_status(
+            tr(
+                "滚轮缩放（Shift 只缩横轴）· 点「适配」恢复自动范围",
+                "Scroll to zoom (Shift: x-axis only) · click Fit to restore auto range",
+            )
+        )
+
+    def _schedule_scroll_preview(self) -> None:
+        if getattr(self, "_scroll_preview_job", None) is not None:
+            return
+        try:
+            self._scroll_preview_job = self.after_idle(self._flush_scroll_preview)
+        except (tk.TclError, AttributeError):
+            self._flush_scroll_preview()
+
+    def _flush_scroll_preview(self) -> None:
+        self._scroll_preview_job = None
+        if self._exporting:
+            return
+        # 交互快路径：只重画坐标区内部底色和曲线并 blit(ax.bbox)，跳过昂贵的刻度文字布局
+        if hasattr(self.canvas, "blit") and hasattr(self.ax, "patch"):
+            try:
+                self.ax.draw_artist(self.ax.patch)
+                for line in self._lines.values():
+                    if line.get_visible():
+                        self.ax.draw_artist(line)
+                for hi in self._sel_lines.values():
+                    if hi.get_visible():
+                        self.ax.draw_artist(hi)
+                self.canvas.blit(self.ax.bbox)
+                return
+            except (ValueError, RuntimeError, tk.TclError, AttributeError):
+                pass
+        self._invalidate_bg()
+        self.canvas.draw_idle()
+
+    def _schedule_scroll_settle(self) -> None:
+        job = getattr(self, "_scroll_settle_job", None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except (tk.TclError, AttributeError):
+                pass
+        try:
+            self._scroll_settle_job = self.after(100, self._finish_scroll_zoom)
+        except (tk.TclError, AttributeError):
+            self._finish_scroll_zoom()
+
+    def _finish_scroll_zoom(self) -> None:
+        self._scroll_settle_job = None
+        self._scrolling = False
+        if self._exporting:
+            return
         self._refresh_marks()
         self._invalidate_bg()
         self.canvas.draw_idle()
         self._emit_view_changed()
-        self._emit_status(
-            tr(
-                tr(
-                    "滚轮缩放（Shift 只缩横轴）· 点「适配」恢复自动范围",
-                    "Scroll to zoom (Shift: x-axis only) · click Fit to restore auto range",
-                ),
-                "Scroll to zoom (Shift: x-axis only) · click Fit to restore auto range",
-            )
-        )
 
     def _on_release(self, event) -> None:
         if self._drag.get("tool"):
@@ -564,15 +776,12 @@ class InteractionMixin:
         self._selection_rect.set_bounds(lo, y0, max(hi - lo, 1e-12), y1 - y0)
         self._emit_status(
             tr(
-                tr(
-                    "框选区间 %.4g ~ %.4g",
-                    "Select range %.4g ~ %.4g",
-                ),
+                "框选区间 %.4g ~ %.4g",
                 "Select range %.4g ~ %.4g",
             )
             % (lo, hi)
         )
-        self._blit_dynamic()
+        self._request_blit_dynamic()
 
     def _finish_selection(self, event) -> None:
         self._drag.pop("selection", None)
@@ -635,15 +844,12 @@ class InteractionMixin:
         rect.set_bounds(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
         self._emit_status(
             tr(
-                tr(
-                    "框选范围 %.4g ~ %.4g",
-                    "Zoom range %.4g ~ %.4g",
-                ),
+                "框选范围 %.4g ~ %.4g",
                 "Zoom range %.4g ~ %.4g",
             )
             % (min(x0, x1), max(x0, x1))
         )
-        self._blit_dynamic()
+        self._request_blit_dynamic()
 
     def _finish_zoom(self, event) -> None:
         """松开：横向拖 → 只看该 x 区间；斜着拖 → 连 y 一起收紧。"""
@@ -684,16 +890,21 @@ class InteractionMixin:
         except (ValueError, TypeError):
             gx, gy = float(event.xdata or 0.0), float(event.ydata or 0.0)
         orig = {}
+        orig_dec = {}
         for s in moved:
             data = self._full.get(s.id)
             if data is not None:
                 orig[s.id] = np.array(data[1], dtype=float, copy=True)
+            dec = self._dec.get(s.id)
+            if dec is not None:
+                orig_dec[s.id] = np.array(dec[1], dtype=float, copy=True)
         self._drag = {
             "tool": tool,
             "grab": (float(gx), float(gy)),
             "grab_px": (float(event.x), float(event.y)),
             "moved": [s.id for s in moved if s.id in self._lines],
             "orig": orig,
+            "orig_dec": orig_dec,
             "value": 1.0 if tool == Tool.DRAG_SCALE else 0.0,
         }
         for sid in self._drag["moved"]:
@@ -709,10 +920,7 @@ class InteractionMixin:
         self.canvas.draw()  # 重建"不含动画曲线"的背景缓存
         self._emit_status(
             tr(
-                tr(
-                    "正在拖动 %d 条曲线（松开鼠标应用，Esc 取消）",
-                    "Dragging %d curve(s) — release to apply, Esc to cancel",
-                ),
+                "正在拖动 %d 条曲线（松开鼠标应用，Esc 取消）",
                 "Dragging %d curve(s) — release to apply, Esc to cancel",
             )
             % len(moved)
@@ -740,26 +948,23 @@ class InteractionMixin:
             value = y_now - grab_y
         self._drag["value"] = value
 
+        orig_dec_map = self._drag.get("orig_dec", {})
         for sid in self._drag.get("moved", []):
             line = self._lines.get(sid)
-            orig = self._drag.get("orig", {}).get(sid)
-            idx = self._dec_idx.get(sid)
-            if line is None or orig is None or idx is None:
+            dec_y = orig_dec_map.get(sid)
+            if line is None or dec_y is None:
                 continue
             try:
                 if is_scale:
-                    line.set_ydata(orig[idx] * value)
+                    line.set_ydata(dec_y * value)
                 else:
-                    line.set_ydata(orig[idx] + value)
+                    line.set_ydata(dec_y + value)
             except (ValueError, TypeError):
                 continue
         if is_scale:
             self._emit_status(
                 tr(
-                    tr(
-                        "缩放 ×%.4g（松开鼠标应用，Esc 取消）",
-                        "Scale ×%.4g — release to apply, Esc to cancel",
-                    ),
+                    "缩放 ×%.4g（松开鼠标应用，Esc 取消）",
                     "Scale ×%.4g — release to apply, Esc to cancel",
                 )
                 % value
@@ -767,15 +972,12 @@ class InteractionMixin:
         else:
             self._emit_status(
                 tr(
-                    tr(
-                        "上下平移 %+.4g（松开鼠标应用，Esc 取消）",
-                        "Shift %+.4g — release to apply, Esc to cancel",
-                    ),
+                    "上下平移 %+.4g（松开鼠标应用，Esc 取消）",
                     "Shift %+.4g — release to apply, Esc to cancel",
                 )
                 % value
             )
-        self._blit_dynamic()
+        self._request_blit_dynamic()
 
     def _finish_drag(self, event=None) -> None:
         drag = self._drag or {}
@@ -859,15 +1061,25 @@ class InteractionMixin:
         self._blit_dynamic()
 
     def _on_destroy(self, event=None) -> None:
-        """控件销毁时取消语言轮询，避免回调打到已销毁的窗口上。"""
+        """控件销毁时取消所有定时任务，避免回调打到已销毁的窗口上。"""
         if event is not None and getattr(event, "widget", self) is not self:
             return
-        job, self._lang_job = getattr(self, "_lang_job", None), None
-        if job is not None:
-            try:
-                self.after_cancel(job)
-            except tk.TclError:
-                pass
+        for attr in (
+            "_lang_job",
+            "_blit_job",
+            "_resize_job",
+            "_resize_apply_job",
+            "_scroll_preview_job",
+            "_scroll_settle_job",
+            "_draw_job",
+        ):
+            job = getattr(self, attr, None)
+            if job is not None:
+                setattr(self, attr, None)
+                try:
+                    self.after_cancel(job)
+                except tk.TclError:
+                    pass
 
     # ---------------------------------------------------------- 状态文字
     def _emit_status(self, text: str) -> None:

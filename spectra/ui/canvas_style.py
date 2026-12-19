@@ -25,8 +25,8 @@ EXPORT_FIGSIZE = (5.6, 4.0)
 EXPORT_PAD_INCHES = 0.05
 
 # 显示层总点数预算：光谱条数多时按总预算压低单条抽稀目标
-# （单条约 2×像素宽，100 条时会到十几万显示点，整图重绘明显变慢）
-DISPLAY_POINT_BUDGET = 90000
+# （单条约 2×像素宽，极值保留；预算降到 45000 兼顾峰值保真与交互帧率）
+DISPLAY_POINT_BUDGET = 45000
 
 # ---- 坐标轴：经典科研风格，只留左/下 spine，刻度朝外、短线 ----
 SPINE_WIDTH = 1.0
@@ -72,6 +72,10 @@ def _configure_matplotlib(theme: ThemeContext) -> None:
             "font.sans-serif": families,
             "axes.unicode_minus": False,
             "figure.autolayout": False,
+            # 交互路径简化与分块渲染：保持峰值轮廓同时显著降低 Agg 栅格化开销
+            "path.simplify": True,
+            "path.simplify_threshold": 0.8,
+            "agg.path.chunksize": 10000,
             # 图例/注释默认带一点圆角，避免直角方框显得生硬
             "legend.fancybox": True,
         }

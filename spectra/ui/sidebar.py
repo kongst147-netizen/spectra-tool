@@ -15,8 +15,14 @@ import tkinter as tk
 from collections.abc import Callable
 
 from .._compat import zip_strict
+from ..core.analysis import (
+    FIRST_PEAK_METHOD_D2_MULTISCALE,
+    FIRST_PEAK_METHOD_D2_RED_EDGE_FIT,
+    FIRST_PEAK_METHOD_LEGACY,
+)
 from . import i18n, icons
 from .colors import resolve_spectrum_colors
+from .menu import radio, show_context_menu
 from .theme import (
     FONT_AUX,
     FONT_BODY,
@@ -112,6 +118,9 @@ class SpectrumList(tk.Frame):
         self._dot_colors: dict[str, str] = {}
         self._hover_index = -1
         self._eye_hover_index = -1
+        self._last_cursor = ""
+        self._last_canvas_size: tuple[int, int] | None = None
+        self._cfg_redraw_job: str | None = None
         self._anchor_id: str | None = None
         self._rename_entry: tk.Entry | None = None
         self._measure_cache: dict[tuple[str, bool], int] = {}
@@ -1052,10 +1061,13 @@ class SpectrumList(tk.Frame):
         self._eye_hover_index = eye_index
         if changed:
             self._redraw_rows(changed)
-        try:
-            self._canvas.configure(cursor="hand2" if index is not None else "")
-        except tk.TclError:
-            pass
+        want_cursor = "hand2" if index is not None else ""
+        if want_cursor != getattr(self, "_last_cursor", ""):
+            self._last_cursor = want_cursor
+            try:
+                self._canvas.configure(cursor=want_cursor)
+            except tk.TclError:
+                pass
         self._update_tooltip(event, index, row_width)
 
     def _update_tooltip(self, event, index: int | None, row_width: int) -> None:
@@ -1101,7 +1113,37 @@ class SpectrumList(tk.Frame):
         except tk.TclError:
             pass
 
-    def _on_configure(self, _event=None) -> None:
+    def _on_configure(self, event=None) -> None:
+        try:
+            if event is not None:
+                size = (int(event.width), int(event.height))
+            else:
+                size = (int(self._canvas.winfo_width()), int(self._canvas.winfo_height()))
+        except (AttributeError, TypeError, ValueError, tk.TclError):
+            self._redraw()
+            return
+        last = getattr(self, "_last_canvas_size", None)
+        if size == last:
+            return
+        width_changed = last is None or size[0] != last[0]
+        self._last_canvas_size = size
+        if not width_changed:
+            # 仅高度变化时行宽度未变，只需更新滚动条显隐，无需整表 delete("all") 重画
+            self._sync_scrollbar()
+            return
+        job = getattr(self, "_cfg_redraw_job", None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except tk.TclError:
+                pass
+        try:
+            self._cfg_redraw_job = self.after(30, self._flush_cfg_redraw)
+        except tk.TclError:
+            self._redraw()
+
+    def _flush_cfg_redraw(self) -> None:
+        self._cfg_redraw_job = None
         self._redraw()
 
     # ---------------------------------------------------------------- 框选
@@ -1363,6 +1405,31 @@ class ProcessingPanel(tk.Frame):
         self.after_idle(self._fit_scroll_height)
 
     # ---------------------------------------------------------------- 构建
+    FIRST_PEAK_METHOD_OPTIONS = (
+        (
+            FIRST_PEAK_METHOD_D2_MULTISCALE,
+            "能量域多尺度二阶导（推荐）",
+            "Multi-scale 2nd Deriv (Recommended)",
+        ),
+        (
+            FIRST_PEAK_METHOD_D2_RED_EDGE_FIT,
+            "二阶导 + 红边高斯精修（弱肩峰）",
+            "2nd Deriv + Red-Edge Gaussian Fit",
+        ),
+        (
+            FIRST_PEAK_METHOD_LEGACY,
+            "经典综合（原谱极大 + 二阶差分）",
+            "Classic (Peak + 2nd Diff)",
+        ),
+    )
+
+    @classmethod
+    def first_peak_method_label(cls, method: str) -> str:
+        for key, zh, en in cls.FIRST_PEAK_METHOD_OPTIONS:
+            if key == method:
+                return i18n.tr(zh, en)
+        return i18n.tr(cls.FIRST_PEAK_METHOD_OPTIONS[0][1], cls.FIRST_PEAK_METHOD_OPTIONS[0][2])
+
     def _build_body(self) -> None:
         theme, p = self.theme, self.palette
         body = self._scroll.body
@@ -1385,6 +1452,48 @@ class ProcessingPanel(tk.Frame):
             rows = (len(tools) + 1) // 2
             for index, (label, key, tool_icon, tooltip) in enumerate(tools):
                 row, column = divmod(index, 2)
+                pad_args = {
+                    "row": row,
+                    "column": column,
+                    "sticky": "ew",
+                    "padx": (0, theme.S(GAP_SM)) if column == 0 else (0, 0),
+                    "pady": (0, theme.S(GAP_SM)) if row < rows - 1 else (0, 0),
+                }
+                if key == "first_peak":
+                    split = tk.Frame(grid, bg=p.surface, bd=0, highlightthickness=0)
+                    split.grid(**pad_args)
+                    self._bindings.add(split, bg="surface")
+                    button = ToolButton(
+                        split,
+                        label,
+                        self._wrap(key),
+                        theme,
+                        variant="tool",
+                        compact=True,
+                        icon=tool_icon,
+                        align="left",
+                        tooltip=tooltip,
+                    )
+                    button.pack(side="left", fill="both", expand=True)
+                    drop = IconButton(
+                        split,
+                        theme,
+                        "chevron-down",
+                        self._open_first_peak_menu,
+                        variant="tool",
+                        size="xs",
+                        tooltip=i18n.tr(
+                            "选择第一激子峰寻峰方式（自动记住）",
+                            "Choose first-peak detection method (remembered)",
+                        ),
+                    )
+                    drop.pack(side="right", fill="y", padx=(theme.S(1), 0))
+                    self._first_peak_split = split
+                    self._first_peak_drop = drop
+                    self._buttons.extend((button, drop))
+                    self._button_by_key[key] = button
+                    self.set_first_peak_method_label(self._current_first_peak_method())
+                    continue
                 button = ToolButton(
                     grid,
                     label,
@@ -1396,13 +1505,7 @@ class ProcessingPanel(tk.Frame):
                     align="left",
                     tooltip=tooltip,
                 )
-                button.grid(
-                    row=row,
-                    column=column,
-                    sticky="ew",
-                    padx=(0, theme.S(GAP_SM)) if column == 0 else (0, 0),
-                    pady=(0, theme.S(GAP_SM)) if row < rows - 1 else (0, 0),
-                )
+                button.grid(**pad_args)
                 self._buttons.append(button)
                 self._button_by_key[key] = button
         self._divider = Divider(body, theme)
@@ -1435,6 +1538,52 @@ class ProcessingPanel(tk.Frame):
         )
         self.redo_button.grid(row=0, column=1, sticky="ew")
         self._buttons.extend((self.undo_button, self.redo_button))
+
+    def _current_first_peak_method(self) -> str:
+        getter = self._cb.get("get_first_peak_method")
+        if getter is not None:
+            try:
+                return str(getter() or FIRST_PEAK_METHOD_D2_MULTISCALE)
+            except Exception:
+                pass
+        return FIRST_PEAK_METHOD_D2_MULTISCALE
+
+    def _select_first_peak_method(self, method: str) -> None:
+        setter = self._cb.get("set_first_peak_method")
+        if setter is not None:
+            setter(method)
+        self.set_first_peak_method_label(method)
+
+    def _open_first_peak_menu(self) -> None:
+        anchor = getattr(self, "_first_peak_split", None) or getattr(self, "_first_peak_drop", None)
+        if anchor is None:
+            return
+        try:
+            x_root = int(anchor.winfo_rootx())
+            y_root = int(anchor.winfo_rooty() + anchor.winfo_height() + 2)
+        except tk.TclError:
+            x_root = y_root = 0
+        entries = [
+            radio(
+                i18n.tr(zh, en),
+                lambda m=key: self._select_first_peak_method(m),
+                checked=lambda m=key: self._current_first_peak_method() == m,
+            )
+            for key, zh, en in self.FIRST_PEAK_METHOD_OPTIONS
+        ]
+        show_context_menu(self.winfo_toplevel(), self.theme, entries, x_root, y_root)
+
+    def set_first_peak_method_label(self, method: str) -> None:
+        button = self._button_by_key.get("first_peak")
+        if button is not None:
+            label = self.first_peak_method_label(method)
+            button.set_tooltip(
+                i18n.tr(
+                    "按第一激子峰归一化（当前：%s）",
+                    "Normalize at first exciton peak (current: %s)",
+                )
+                % label
+            )
 
     def _wrap(self, key: str) -> Callable[[], None]:
         def handler() -> None:
